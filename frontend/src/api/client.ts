@@ -1,0 +1,416 @@
+export interface SeriesSummary {
+  id: string
+  title: string
+  description?: string
+  cover_url?: string
+  episode_count?: number
+  author?: string
+  category?: string
+}
+
+export interface InfoRow {
+  kind: number
+  text: string
+  schema?: string
+}
+
+export interface Novel {
+  book_id: string
+  title: string
+  short_title?: string
+  status: number
+  tags?: string[]
+  reads?: number
+  cover_url?: string
+}
+
+export interface Series extends SeriesSummary {
+  status?: number
+  pay_type?: number
+  content_type?: number
+  platform?: number
+  heat?: number
+  play_count?: number
+  follow_count?: number
+  digg_count?: number
+  created_at?: string
+  right_text?: string
+  subtitles?: string[]
+  is_multi_season?: boolean
+  season_index?: number
+  related_album_id?: string
+  novel?: Novel
+  rows?: InfoRow[]
+}
+
+export interface Episode {
+  id: string
+  series_id: string
+  number: number
+  title?: string
+  duration_seconds?: number
+  playable: boolean
+  vertical?: boolean
+  is_new?: boolean
+  cover_url?: string
+  comment_count?: number
+  digg_count?: number
+}
+
+export interface Page<T> {
+  items: T[]
+  cursor?: string
+  has_more: boolean
+}
+
+export interface Season {
+  series_id: string
+  title?: string
+  index?: number
+  cover_url?: string
+  episode_count?: number
+  status?: number
+}
+
+export interface Album {
+  id: string
+  title?: string
+  description?: string
+  cover_url?: string
+  season_count?: number
+  seasons?: Season[]
+}
+
+export interface Recommend {
+  cell_title?: string
+  items: SeriesSummary[]
+}
+
+export interface Danmaku {
+  id: string
+  text: string
+  offset_ms: number
+  likes?: number
+  plus_ones?: number
+}
+
+export interface DanmakuResponse {
+  items: Danmaku[]
+  total?: number
+}
+
+export interface Suggestion {
+  text: string
+  keyword?: string
+  kind?: number
+}
+
+export interface HotItem {
+  position: number
+  series_id: string
+  title: string
+  cover_url?: string
+  episode_count?: number
+  search_score?: string
+  heat?: string
+  tag?: string
+}
+
+export interface HotTopic {
+  id: string
+  title: string
+  query?: string
+  heat?: string
+}
+
+export interface HotBoard {
+  name: string
+  items?: HotItem[]
+  topics?: HotTopic[]
+}
+
+export interface HotSearch {
+  guesses?: HotItem[]
+  boards?: HotBoard[]
+}
+
+export interface RankBoard {
+  id: string
+  name: string
+  selected?: boolean
+}
+
+export interface RankContent {
+  id: string
+  name: string
+  selected?: boolean
+  boards: RankBoard[]
+}
+
+export interface RankChange {
+  kind: number
+  places?: number
+}
+
+export interface RankItem {
+  rank?: number
+  position?: number
+  promoted?: boolean
+  series_id?: string
+  title?: string
+  cover_url?: string
+  score?: string
+  episode_count?: number
+  actor?: string
+  actor_id?: string
+  user_id?: string
+  avatar_url?: string
+  intro?: string
+  details?: string[]
+  change?: RankChange
+}
+
+export interface ShortRanking {
+  contents: RankContent[]
+  content: string
+  board: string
+  version?: string
+  items: RankItem[]
+  has_more: boolean
+  cursor?: string
+}
+
+export interface FilterOption {
+  name: string
+  value: string
+}
+
+export interface FilterRow {
+  key: string
+  name: string
+  options: FilterOption[]
+}
+
+export interface NewRelease {
+  series_id: string
+  title: string
+  description?: string
+  cover_url?: string
+  episode_count?: number
+  online: boolean
+  publish_at?: string
+  categories?: string[]
+  heat?: string
+  note?: string
+}
+
+export interface NewReleasePage {
+  date?: string
+  dates?: string[]
+  items: NewRelease[]
+  has_more: boolean
+  cursor?: string
+}
+
+export interface Person {
+  user_id: string
+  name: string
+  description?: string
+  avatar_url?: string
+  tags?: string[]
+  labels?: string[]
+  followers?: number
+  likes?: number
+}
+
+export interface Work {
+  series_id: string
+  title: string
+  description?: string
+  cover_url?: string
+  episode_count?: number
+  tags?: string[]
+  heat?: number
+  plays?: number
+}
+
+export interface StreamOption {
+  token: string
+  definition: string
+  quality?: string
+  codec?: string
+  width?: number
+  height?: number
+  bitrate?: number
+  size?: number
+  protected: boolean
+  has_separate_audio?: boolean
+  direct_url?: string
+  backup_url?: string
+  audio_url?: string
+  key_hex?: string
+  play_url: string
+  download_url: string
+}
+
+export interface PlaybackInfo {
+  episode_id: string
+  video_id?: string
+  duration_seconds?: number
+  expires_at?: number
+  protected: boolean
+  ffmpeg_available: boolean
+  default_token?: string
+  streams: StreamOption[]
+}
+
+export interface ServerStatus {
+  ok: boolean
+  ffmpeg_available: boolean
+  signer_mode: 'builtin' | 'remote'
+  signer_url?: string
+  has_signer_token?: boolean
+  cache_files: number
+  cache_bytes: number
+}
+
+export class ApiError extends Error {
+  code: string
+  status: number
+  constructor(code: string, message: string, status: number) {
+    super(message)
+    this.code = code
+    this.status = status
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, init)
+  const text = await res.text()
+  let data: any = null
+  if (text) {
+    try {
+      data = JSON.parse(text)
+    } catch {
+      if (!res.ok) throw new ApiError('HTTP_ERROR', text, res.status)
+    }
+  }
+  if (!res.ok) {
+    const code = data?.error?.code || 'HTTP_ERROR'
+    const message = data?.error?.message || `请求失败 (HTTP ${res.status})`
+    throw new ApiError(code, message, res.status)
+  }
+  return data as T
+}
+
+function qs(params: Record<string, string | number | undefined | null>): string {
+  const sp = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && String(v) !== '') {
+      sp.set(k, String(v))
+    }
+  }
+  const s = sp.toString()
+  return s ? `?${s}` : ''
+}
+
+export const api = {
+  status: () => request<ServerStatus>('/api/status'),
+  updateSigner: (signer_url: string, signer_token = '') =>
+    request<{ ok: boolean; signer_mode: string; signer_url: string; message: string }>('/api/settings/signer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ signer_url, signer_token }),
+    }),
+  resetDevice: () => request<{ ok: boolean; message: string }>('/api/device/reset', { method: 'POST' }),
+  clearCache: () => request<{ ok: boolean }>('/api/cache/clear', { method: 'POST' }),
+
+  discover: (channel = '推荐', cursor = '', refresh = false) =>
+    request<Page<SeriesSummary>>(`/api/discover${qs({ channel, cursor, refresh: refresh ? 1 : undefined })}`),
+
+  search: (q: string, opts?: { cursor?: string; filters?: string[]; tab?: string }) =>
+    request<Page<SeriesSummary>>(
+      `/api/search${qs({
+        q,
+        cursor: opts?.cursor,
+        tab: opts?.tab,
+        filters: opts?.filters?.join(','),
+      })}`,
+    ),
+
+  suggest: (prefix: string) =>
+    request<{ items: Suggestion[] }>(`/api/search/suggest${qs({ prefix })}`),
+
+  hotSearch: () => request<HotSearch>('/api/search/hot'),
+  searchCues: () => request<{ items: string[] }>('/api/search/cues'),
+
+  newReleases: (date = '', cursor = '') =>
+    request<NewReleasePage>(`/api/new-releases${qs({ date, cursor })}`),
+
+  shortRank: (content = '', board = '', cursor = '') =>
+    request<ShortRanking>(`/api/rank${qs({ content, board, cursor })}`),
+
+  filterPanel: (genre = '') =>
+    request<{ rows: FilterRow[] }>(`/api/filter/panel${qs({ genre })}`),
+
+  shortFilter: (selections: Record<string, string[]>, cursor = '') =>
+    request<Page<SeriesSummary>>('/api/filter', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ selections, cursor }),
+    }),
+
+  seriesDetail: (id: string) =>
+    request<{ series: Series; episodes: Episode[] }>(`/api/series/${encodeURIComponent(id)}`),
+
+  seasons: (id: string) =>
+    request<Album>(`/api/series/${encodeURIComponent(id)}/seasons`),
+
+  recommend: (id: string) =>
+    request<Recommend>(`/api/series/${encodeURIComponent(id)}/recommend`),
+
+  danmaku: (seriesId: string, episodeId: string) =>
+    request<DanmakuResponse>(
+      `/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/danmaku?all=1`,
+    ),
+
+  person: (id: string) => request<Person>(`/api/person/${encodeURIComponent(id)}`),
+
+  personWorks: (id: string, cursor = '') =>
+    request<Page<Work>>(`/api/person/${encodeURIComponent(id)}/works${qs({ cursor })}`),
+
+  resolvePlayback: (episodeId: string, refresh = false) =>
+    request<PlaybackInfo>(
+      `/api/episodes/${encodeURIComponent(episodeId)}/play${refresh ? '?refresh=1' : ''}`,
+    ),
+}
+
+export function formatCount(n?: number): string {
+  if (!n || n <= 0) return ''
+  if (n >= 100_000_000) return `${(n / 100_000_000).toFixed(1)}亿`
+  if (n >= 10_000) return `${(n / 10_000).toFixed(1)}万`
+  return String(n)
+}
+
+export function formatDuration(sec?: number): string {
+  if (!sec || sec <= 0) return ''
+  const m = Math.floor(sec / 60)
+  const s = Math.floor(sec % 60)
+  return `${m}:${String(s).padStart(2, '0')}`
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`
+}
+
+export function proxyImg(url?: string): string {
+  if (!url) return ''
+  if (url.startsWith('/api/img')) return url
+  if (/^https?:\/\//i.test(url)) {
+    return `/api/img?url=${encodeURIComponent(url)}`
+  }
+  return url
+}

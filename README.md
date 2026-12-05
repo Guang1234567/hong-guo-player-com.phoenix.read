@@ -1,0 +1,148 @@
+# hong-guo-player-com.phoenix.read
+
+基于 **Wails3** 框架的红果短剧第三方桌面播放器。
+
+- **前端界面 / 播放器 / 后端业务接口**：迁移自
+  [meimingqi222/openhongguo-web](https://github.com/meimingqi222/openhongguo-web)。
+  技术栈为 Vue3 + Vite + 原生 fetch，完整保留目录、搜索、筛选、榜单、人物、剧集、播放、
+  弹幕，以及图片 / 流媒体代理等功能。
+- **Wails3 桌面壳接法**：参照
+  [`rizxfrog/HGplayer`](https://github.com/rizxfrog/HGplayer)，涵盖内嵌前端产物、主窗口、
+  同源 HTTP 服务、数据目录解析与 Windows 打包骨架。
+- **协议 SDK**：以 vendored 形式置于
+  [Guang1234567/openhongguo forked from meimingqi222/openhongguo](https://github.com/Guang1234567/openhongguo)，包含上游社区的兼容性修复；`go.mod` 通过 `replace` 引用。
+
+> 本项目仅用于学习与个人研究，使用请遵守对应平台的用户协议及相关法律法规。
+
+---
+
+## 目录结构
+
+```
+hong-guo-player-com.phoenix.read/
+├── main.go                     # Wails3 入口：组装服务、挂载同源路由、创建主窗口
+├── go.mod / go.sum
+├── Taskfile.yml                # wails3/task 任务入口（dev / build / package / run）
+├── build/
+│   ├── config.yml              # Wails3 信息与 dev 模式配置
+│   ├── Taskfile.yml            # 通用构建任务（前端依赖、产物、bindings、图标）
+│   └── windows/…               # Windows 打包（syso、NSIS、MSIX、清单）
+├── internal/
+│   ├── apppath/                # 应用数据目录解析（环境变量 / 用户目录）
+│   ├── api/                    # HTTP 业务接口（目录/搜索/详情/播放/弹幕/榜单…）
+│   └── media/                  # 流媒体与图片代理、本地缓存、HEIC/FFmpeg 处理
+├── third_party/openhongguo/    # 协议 SDK（本地 vendored）
+└── frontend/                   # Vue3 + Vite 前端（迁移自 openhongguo-web）
+    ├── src/
+    ├── package.json
+    ├── vite.config.ts          # 产物输出到 frontend/dist，供 Go embed 内嵌
+    └── dist/                   # 前端构建产物（go:embed all:frontend/dist）
+```
+
+## 技术栈
+
+- 后端：Go 1.26+、Wails3 (`github.com/wailsapp/wails/v3 v3.0.0`)、标准库 `net/http`
+- 前端：Vue 3、Vue Router 4、Vite 6、TypeScript、lucide-vue-next、libheif-js
+- 桌面：以 Windows（WebView2）为主；macOS / Linux 打包骨架随 Wails3 模板保留
+
+## 前置要求
+
+- Go **1.26+**（wails/v3 v3.0.0 要求）
+- Node.js **20+** 与 npm
+- [Wails3 CLI](https://wails.io/)：`wails3 version` 可正常执行
+- Windows 桌面运行时：WebView2（Win11 自带；旧版本可通过 NSIS 引导包安装）
+
+## 快速开始
+
+### 1. 开发模式（推荐，Wails3 热加载）
+
+```bash
+# 在项目根目录执行
+wails3 task dev
+# 等价于：wails3 dev -config ./build/config.yml -port 9245
+```
+
+- 前端由 Vite dev server 提供（端口见 `Taskfile.yml` 的 `VITE_PORT`），
+  `/api` 由 Go 后端处理；Vite 开发代理指向 `127.0.0.1:8080`。
+- 首次运行会自动安装前端依赖并生成 Wails bindings（本项目未暴露绑定方法，bindings 为空）。
+
+### 2. 纯手动构建（不依赖 wails3 CLI 任务）
+
+```bash
+# 2.1 构建前端产物到 frontend/dist
+cd frontend
+npm install
+npm run build
+cd ..
+
+# 2.2 构建桌面可执行文件（Windows）
+go build -o bin/hong-guo-player.exe .
+```
+
+> 注意：`//go:embed all:frontend/dist` 要求 `frontend/dist` 目录必须存在。
+> 首次裸 `go build` 前请先执行一次前端构建，或保留仓库内的占位 `dist/index.html`。
+
+### 3. 生产打包
+
+```bash
+# 构建当前平台可执行文件
+wails3 task build
+
+# 打包安装程序（默认 Windows NSIS）
+wails3 task package
+
+# 指定安装范围 / 格式
+wails3 task package FORMAT=msix
+wails3 task package INSTALL_SCOPE=user
+```
+
+打包产物位于 `bin/`。修改 `build/config.yml` 中的 `info`（公司、产品、标识、版本）后，
+执行 `wails3 task common:update:build-assets` 即可重新生成图标、syso、plist/清单等资产。
+
+## 同源 HTTP 服务（浏览器访问）
+
+除桌面窗口外，应用默认再启动一个同源 HTTP 服务，便于用系统浏览器（含局域网内其它设备）
+访问同一套前端与 `/api` 后端：
+
+- 监听地址：`127.0.0.1:8080`
+- 覆盖方式：环境变量 `HGPP_WEB_ADDR`（设为 `0.0.0.0:8080` 允许局域网访问；设为 `-` 关闭）
+
+## 环境变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `HGPP_DATA_DIR` | 系统用户目录下的应用目录 | 数据根目录（设备档案、设置、媒体缓存、日志） |
+| `HGPP_WEB_ADDR` | `127.0.0.1:8080` | 浏览器访问用的同源 HTTP 地址，`-` 关闭 |
+| `HGPP_SIGNER_URL` | 空 | 远端签名服务地址（可选） |
+| `HGPP_SIGNER_TOKEN` | 空 | 远端签名服务令牌（可选） |
+| `HGPP_DEVICE_RESETS` | `3` | 匿名设备身份重置次数 |
+| `HGPP_CACHE_MAX_MB` | `512` | 媒体/图片缓存上限（MB） |
+| `HGPP_FFMPEG_PATH` | 空 | 本机 FFmpeg 可执行文件路径（可选，用于服务端转封装兜底） |
+| `HGPP_DEBUG_PORT` | `9222` | 开发模式 WebView2 远程调试端口 |
+
+## 数据目录
+
+- Windows：`%APPDATA%\hong-guo-player-com.phoenix.read\`
+- macOS / Linux：`~/.hong-guo-player-com.phoenix.read/`
+- 其中 `data/` 存放匿名设备档案（`anonymous.json`）、设置（`settings.json`）与媒体缓存；
+  可通过 `HGPP_DATA_DIR` 覆盖。
+
+## 接口概览（`/api`）
+
+后端在 `internal/api/handler.go` 注册，前端在 `frontend/src/api/client.ts` 调用，主要包括：
+
+- 目录：`GET /api/discover`、`GET /api/new-releases`、`GET /api/rank`
+- 搜索：`GET /api/search`、`/api/search/suggest`、`/api/search/hot`、`/api/search/cues`
+- 筛选：`GET /api/filter/panel`、`POST /api/filter`
+- 剧集：`GET /api/series/{id}`、`/seasons`、`/recommend`、`/episodes/{episodeId}/danmaku`
+- 人物：`GET /api/person/{id}`、`/api/person/{id}/works`
+- 播放：`GET /api/episodes/{id}/play`、`GET /api/stream/{token}`
+- 代理：`GET /api/img`（图片/HEIC）
+- 状态与维护：`GET /api/status`、`GET /api/health`、`POST /api/settings/signer`、
+  `POST /api/device/reset`、`POST /api/cache/clear`
+
+## 备注
+
+- 前端的历史、收藏等轻量状态保存在 WebView 本地存储；设备档案与媒体缓存由后端落盘到数据目录。
+- 播放优先使用浏览器直连 CDN + 本地解密（WebCrypto / MSE）；对受保护或需要兜底的场景改走服务端流媒体代理。
+- Linux 原生构建需要 GTK4 + WebKitGTK 6.0 开发库；本项目以 Windows 桌面为主要目标平台。

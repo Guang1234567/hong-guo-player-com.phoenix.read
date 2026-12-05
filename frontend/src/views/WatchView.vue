@@ -1,0 +1,926 @@
+<script setup lang="ts">
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import {
+  api,
+  formatCount,
+  formatDuration,
+  type Series,
+  type Episode,
+  type PlaybackInfo,
+  type StreamOption,
+  type Album,
+  type SeriesSummary,
+  type Danmaku,
+} from '@/api/client'
+import { libraryStore } from '@/stores/history'
+import { prefsStore } from '@/stores/prefs'
+import SeamlessPlayer from '@/components/SeamlessPlayer.vue'
+import DramaCard from '@/components/DramaCard.vue'
+import {
+  Bookmark,
+  BookmarkCheck,
+  SkipBack,
+  SkipForward,
+  Download,
+  RefreshCw,
+  MessageSquareText,
+  Lock,
+  Flame,
+  Eye,
+} from 'lucide-vue-next'
+
+const route = useRoute()
+const router = useRouter()
+
+const seriesId = computed(() => String(route.params.id || ''))
+const series = ref<Series | null>(null)
+const episodes = ref<Episode[]>([])
+const seasons = ref<Album | null>(null)
+const recommends = ref<SeriesSummary[]>([])
+const detailLoading = ref(false)
+const detailError = ref('')
+
+const currentEpisode = ref<Episode | null>(null)
+const playback = ref<PlaybackInfo | null>(null)
+const selectedToken = ref('')
+const playLoading = ref(false)
+const playError = ref('')
+
+// Preloaded next episode playback state for seamless zero-wait handover
+const nextPlayback = ref<PlaybackInfo | null>(null)
+const nextEpisodeForPreload = ref<Episode | null>(null)
+
+const danmakuList = ref<Danmaku[]>([])
+const danmakuEnabled = computed({
+  get: () => prefsStore.danmakuEnabled,
+  set: (v: boolean) => {
+    prefsStore.danmakuEnabled = v
+  },
+})
+const autoNext = computed({
+  get: () => prefsStore.autoNext,
+  set: (v: boolean) => {
+    prefsStore.autoNext = v
+  },
+})
+const playbackRate = computed({
+  get: () => prefsStore.playbackRate,
+  set: (v: number) => {
+    prefsStore.playbackRate = v
+  },
+})
+const resumeSeconds = ref(0)
+const playMode = ref<'direct' | 'proxy'>('direct')
+
+const playerRef = ref<InstanceType<typeof SeamlessPlayer> | null>(null)
+
+// Episode chunking for long series (e.g. 1-30, 31-60, 61-90)
+const CHUNK_SIZE = 30
+const activeChunk = ref(0)
+
+const episodeChunks = computed(() => {
+  const total = episodes.value.length
+  const chunks: { label: string; start: number; end: number }[] = []
+  for (let i = 0; i < total; i += CHUNK_SIZE) {
+    const start = i
+    const end = Math.min(i + CHUNK_SIZE, total)
+    chunks.push({
+      label: `${episodes.value[start].number}-${episodes.value[end - 1].number}`,
+      start,
+      end,
+    })
+  }
+  return chunks
+})
+
+const visibleEpisodes = computed(() => {
+  const ch = episodeChunks.value[activeChunk.value]
+  if (!ch) return episodes.value
+  return episodes.value.slice(ch.start, ch.end)
+})
+
+const currentIndex = computed(() => {
+  if (!currentEpisode.value) return -1
+  return episodes.value.findIndex((e) => e.id === currentEpisode.value!.id)
+})
+
+const hasPrev = computed(() => currentIndex.value > 0)
+const hasNext = computed(() => currentIndex.value >= 0 && currentIndex.value < episodes.value.length - 1)
+
+const nextEpisode = computed<Episode | null>(() => {
+  if (!hasNext.value) return null
+  return episodes.value[currentIndex.value + 1] || null
+})
+
+function pickMatchingStream(info: PlaybackInfo | null): StreamOption | null {
+  if (!info?.streams?.length) return null
+  if (prefsStore.preferredDefinition) {
+    const matched = info.streams.find((s) => s.definition === prefsStore.preferredDefinition)
+    if (matched) return matched
+  }
+  return info.streams.find((s) => s.token === info.default_token) || info.streams[0]
+}
+
+const activeStream = computed<StreamOption | null>(() => {
+  if (!playback.value?.streams?.length) return null
+  return (
+    playback.value.streams.find((s) => s.token === selectedToken.value) ||
+    playback.value.streams[0]
+  )
+})
+
+const nextStream = computed<StreamOption | null>(() => {
+  if (!nextPlayback.value || !nextEpisode.value) return null
+  if (nextPlayback.value.episode_id !== nextEpisode.value.id) return null
+  return pickMatchingStream(nextPlayback.value)
+})
+
+const isVerticalVideo = computed(() => {
+  const s = activeStream.value
+  if (s?.width && s?.height) return s.height > s.width
+  return currentEpisode.value?.vertical ?? true
+})
+
+const isFav = computed(() => (series.value ? libraryStore.isFavorite(series.value.id) : false))
+
+const downloadHref = computed(() => {
+  if (!activeStream.value || !series.value || !currentEpisode.value) return ''
+  const name = `${series.value.title}_第${currentEpisode.value.number}集_${activeStream.value.definition}.mp4`
+  return `${activeStream.value.download_url}&name=${encodeURIComponent(name)}`
+})
+
+let lastSavedAt = 0
+
+async function loadSeries(id: string) {
+  if (!id) return
+  detailLoading.value = true
+  detailError.value = ''
+  series.value = null
+  episodes.value = []
+  seasons.value = null
+  recommends.value = []
+  currentEpisode.value = null
+  playback.value = null
+  nextPlayback.value = null
+  nextEpisodeForPreload.value = null
+  danmakuList.value = []
+
+  try {
+    const data = await api.seriesDetail(id)
+    series.value = data.series
+    episodes.value = data.episodes || []
+
+    const queryEp = Number(route.query.ep)
+    const saved = libraryStore.getWatchProgress(id)
+    let target: Episode | undefined
+    if (queryEp > 0) {
+      target = episodes.value.find((e) => e.number === queryEp)
+    } else if (saved) {
+      target = episodes.value.find((e) => e.id === saved.episodeId || e.number === saved.episodeNumber)
+      if (target) {
+        const dur = saved.duration || target.duration_seconds || 0
+        if (saved.position > 3 && (dur <= 0 || saved.position < dur - 5)) {
+          resumeSeconds.value = saved.position
+        } else {
+          resumeSeconds.value = 0
+        }
+      }
+    }
+    if (!target && episodes.value.length) {
+      target = episodes.value[0]
+    }
+    if (target) {
+      await selectEpisode(target, false)
+    }
+
+    api
+      .seasons(id)
+      .then((res) => {
+        if (seriesId.value === id && (res.seasons?.length || 0) > 1) {
+          seasons.value = res
+        }
+      })
+      .catch(() => {})
+
+    api
+      .recommend(id)
+      .then((res) => {
+        if (seriesId.value === id) {
+          recommends.value = (res.items || []).filter((it) => it.id !== id).slice(0, 12)
+        }
+      })
+      .catch(() => {})
+  } catch (e: any) {
+    detailError.value = e?.message || '短剧详情加载失败'
+  } finally {
+    detailLoading.value = false
+  }
+}
+
+async function selectEpisode(ep: Episode, refresh = false) {
+  const preloaded = !refresh && nextPlayback.value?.episode_id === ep.id ? nextPlayback.value : null
+
+  currentEpisode.value = ep
+  const idx = episodes.value.findIndex((x) => x.id === ep.id)
+  if (idx >= 0) {
+    activeChunk.value = Math.floor(idx / CHUNK_SIZE)
+  }
+
+  playError.value = ''
+  danmakuList.value = []
+  nextPlayback.value = null
+  nextEpisodeForPreload.value = null
+
+  if (route.query.ep !== String(ep.number)) {
+    router.replace({ query: { ...route.query, ep: String(ep.number) } }).catch(() => {})
+  }
+
+  if (series.value) {
+    libraryStore.recordWatch({
+      seriesId: series.value.id,
+      title: series.value.title,
+      coverUrl: series.value.cover_url,
+      episodeId: ep.id,
+      episodeNumber: ep.number,
+      totalEpisodes: series.value.episode_count || episodes.value.length,
+      position: resumeSeconds.value,
+      duration: ep.duration_seconds,
+    })
+  }
+
+  // Load danmaku in background
+  const sid = seriesId.value
+  api
+    .danmaku(sid, ep.id)
+    .then((res) => {
+      if (currentEpisode.value?.id === ep.id) {
+        danmakuList.value = (res.items || []).sort((a, b) => a.offset_ms - b.offset_ms)
+      }
+    })
+    .catch(() => {})
+
+  // Seamless path: reuse already-resolved & pre-buffered playback info immediately!
+  if (preloaded) {
+    playLoading.value = false
+    playback.value = preloaded
+    const chosen = pickMatchingStream(preloaded)
+    selectedToken.value = chosen?.token || preloaded.default_token || preloaded.streams[0]?.token || ''
+    return
+  }
+
+  playLoading.value = true
+  playback.value = null
+  selectedToken.value = ''
+
+  try {
+    const info = await api.resolvePlayback(ep.id, refresh)
+    if (currentEpisode.value?.id !== ep.id) return
+    playback.value = info
+    const chosen = pickMatchingStream(info)
+    selectedToken.value = chosen?.token || info.default_token || info.streams[0]?.token || ''
+  } catch (e: any) {
+    if (currentEpisode.value?.id !== ep.id) return
+    playError.value = e?.message || '播放地址解析失败'
+  } finally {
+    if (currentEpisode.value?.id === ep.id) {
+      playLoading.value = false
+    }
+  }
+}
+
+async function handlePreloadNext() {
+  const nxt = nextEpisode.value
+  if (!nxt || !nxt.playable) return
+  if (nextPlayback.value?.episode_id === nxt.id) return
+  nextEpisodeForPreload.value = nxt
+  try {
+    const info = await api.resolvePlayback(nxt.id)
+    if (nextEpisode.value?.id === nxt.id) {
+      nextPlayback.value = info
+    }
+  } catch {
+    // Non-critical preload failure
+  }
+}
+
+function switchQuality(token: string) {
+  if (token === selectedToken.value) return
+  const st = playback.value?.streams.find((s) => s.token === token)
+  if (st?.definition) {
+    prefsStore.preferredDefinition = st.definition
+  }
+  resumeSeconds.value = playerRef.value?.getCurrentTime() || 0
+  selectedToken.value = token
+}
+
+function goPrev() {
+  if (hasPrev.value) {
+    resumeSeconds.value = 0
+    selectEpisode(episodes.value[currentIndex.value - 1])
+  }
+}
+
+function goNext() {
+  if (hasNext.value) {
+    resumeSeconds.value = 0
+    selectEpisode(episodes.value[currentIndex.value + 1])
+  }
+}
+
+function toggleFavorite() {
+  if (!series.value) return
+  libraryStore.toggleFavorite({
+    seriesId: series.value.id,
+    title: series.value.title,
+    coverUrl: series.value.cover_url,
+    episodeCount: series.value.episode_count || episodes.value.length,
+  })
+}
+
+function onPlayerTimeUpdate(sec: number, dur: number) {
+  const now = Date.now()
+  if (now - lastSavedAt > 4000 && series.value && currentEpisode.value) {
+    lastSavedAt = now
+    libraryStore.recordWatch({
+      seriesId: series.value.id,
+      title: series.value.title,
+      coverUrl: series.value.cover_url,
+      episodeId: currentEpisode.value.id,
+      episodeNumber: currentEpisode.value.number,
+      totalEpisodes: series.value.episode_count || episodes.value.length,
+      position: Math.floor(sec),
+      duration: Math.floor(dur || currentEpisode.value.duration_seconds || 0),
+    })
+  }
+}
+
+watch(
+  seriesId,
+  (id) => {
+    resumeSeconds.value = 0
+    loadSeries(id)
+  },
+  { immediate: true },
+)
+
+onBeforeUnmount(() => {
+  if (series.value && currentEpisode.value) {
+    const pos = Math.floor(playerRef.value?.getCurrentTime() || 0)
+    libraryStore.recordWatch({
+      seriesId: series.value.id,
+      title: series.value.title,
+      coverUrl: series.value.cover_url,
+      episodeId: currentEpisode.value.id,
+      episodeNumber: currentEpisode.value.number,
+      totalEpisodes: series.value.episode_count || episodes.value.length,
+      position: pos,
+      duration: currentEpisode.value.duration_seconds || 0,
+    })
+  }
+})
+</script>
+
+<template>
+  <div class="container page">
+    <div v-if="detailLoading" class="state-box">正在加载剧集与分集列表…</div>
+    <div v-else-if="detailError" class="state-box">
+      <p>{{ detailError }}</p>
+      <button class="btn btn-primary" @click="loadSeries(seriesId)">重试</button>
+    </div>
+
+    <template v-else-if="series">
+      <div class="watch-layout">
+        <!-- Left: Seamless Dual-Slot Video Theater -->
+        <div class="player-column">
+          <SeamlessPlayer
+            ref="playerRef"
+            :series-title="series.title"
+            :episodes="episodes"
+            :current-episode="currentEpisode"
+            :active-stream="activeStream"
+            :streams="playback?.streams || []"
+            :selected-token="selectedToken"
+            :next-episode="nextEpisode"
+            :next-stream="nextStream"
+            :danmaku-list="danmakuList"
+            :danmaku-enabled="danmakuEnabled"
+            :auto-next="autoNext"
+            :playback-rate="playbackRate"
+            :is-vertical="isVerticalVideo"
+            :play-loading="playLoading"
+            :play-error="playError"
+            :resume-seconds="resumeSeconds"
+            :duration-hint="playback?.duration_seconds || currentEpisode?.duration_seconds || 0"
+            @prev="goPrev"
+            @next="goNext"
+            @select-episode="(ep) => { resumeSeconds = 0; selectEpisode(ep) }"
+            @switch-quality="switchQuality"
+            @update:danmaku-enabled="(v) => (danmakuEnabled = v)"
+            @update:auto-next="(v) => (autoNext = v)"
+            @update:playback-rate="(v) => (playbackRate = v)"
+            @retry="currentEpisode && selectEpisode(currentEpisode, true)"
+            @time-update="onPlayerTimeUpdate"
+            @request-preload-next="handlePreloadNext"
+            @mode-change="(m) => (playMode = m)"
+          />
+
+          <!-- Controls Toolbar under Video -->
+          <div class="control-bar">
+            <div class="ctrl-group">
+              <button class="btn btn-sm ctrl-btn" :disabled="!hasPrev" @click="goPrev">
+                <SkipBack :size="14" />
+                上一集
+              </button>
+              <button class="btn btn-sm btn-primary ctrl-btn" :disabled="!hasNext" @click="goNext">
+                下一集
+                <SkipForward :size="14" />
+              </button>
+              <button
+                class="btn btn-sm ctrl-btn"
+                :class="{ 'btn-active': danmakuEnabled }"
+                @click="danmakuEnabled = !danmakuEnabled"
+              >
+                <MessageSquareText :size="14" />
+                弹幕{{ danmakuEnabled ? '开' : '关' }}
+                <span v-if="danmakuList.length" class="mini-count">({{ danmakuList.length }})</span>
+              </button>
+            </div>
+
+            <div class="ctrl-group">
+              <select
+                v-if="playback?.streams?.length"
+                class="ctrl-select quality-select"
+                aria-label="清晰度"
+                :value="selectedToken"
+                @change="switchQuality(($event.target as HTMLSelectElement).value)"
+              >
+                <option v-for="s in playback.streams" :key="s.token" :value="s.token">
+                  {{ s.definition }}{{ s.codec ? ` · ${s.codec === 'bytevc1' ? 'HEVC' : s.codec}` : '' }}
+                </option>
+              </select>
+
+              <select
+                class="ctrl-select"
+                aria-label="播放倍速"
+                :value="playbackRate"
+                @change="playbackRate = Number(($event.target as HTMLSelectElement).value)"
+              >
+                <option :value="0.75">0.75x</option>
+                <option :value="1">1.0x</option>
+                <option :value="1.25">1.25x</option>
+                <option :value="1.5">1.5x</option>
+                <option :value="2">2.0x</option>
+              </select>
+
+              <a
+                v-if="downloadHref"
+                :href="downloadHref"
+                class="btn btn-sm ctrl-btn"
+                title="下载当前分集（已自动解密为明文 MP4）"
+              >
+                <Download :size="14" />
+                下载
+              </a>
+
+              <button
+                v-if="currentEpisode"
+                class="btn btn-sm ctrl-btn ctrl-icon-btn"
+                title="重新解析播放地址"
+                aria-label="重新解析播放地址"
+                @click="selectEpisode(currentEpisode, true)"
+              >
+                <RefreshCw :size="14" />
+              </button>
+            </div>
+          </div>
+
+          <!-- Series Info Card -->
+          <section class="info-card">
+            <div class="info-top">
+              <div>
+                <h1 class="series-title">
+                  {{ series.title }}
+                  <span v-if="currentEpisode" class="ep-now">第 {{ currentEpisode.number }} 集</span>
+                </h1>
+                <div class="meta-line">
+                  <span v-if="series.right_text">{{ series.right_text }}</span>
+                  <span v-else-if="episodes.length">共 {{ episodes.length }} 集</span>
+                  <span v-if="series.heat" class="meta-icon">
+                    <Flame :size="13" />
+                    {{ formatCount(series.heat) }} 热度
+                  </span>
+                  <span v-if="series.play_count" class="meta-icon">
+                    <Eye :size="13" />
+                    {{ formatCount(series.play_count) }} 播放
+                  </span>
+                  <span v-if="activeStream?.protected" class="meta-icon drm-note">
+                    <Lock :size="12" />
+                    {{ playMode === 'direct' ? '前端直连 · 本地解密' : '服务端流式解密' }}
+                  </span>
+                </div>
+              </div>
+
+              <button class="btn" :class="{ 'btn-primary': isFav }" @click="toggleFavorite">
+                <BookmarkCheck v-if="isFav" :size="16" />
+                <Bookmark v-else :size="16" />
+                {{ isFav ? '已追剧' : '加入片单' }}
+              </button>
+            </div>
+
+            <div v-if="series.rows?.length" class="tags-row">
+              <span v-for="(r, idx) in series.rows" :key="idx" class="info-tag">{{ r.text }}</span>
+            </div>
+
+            <p v-if="series.description" class="series-desc">{{ series.description }}</p>
+
+            <div v-if="seasons?.seasons?.length" class="seasons-bar">
+              <span class="seasons-label">全系列季：</span>
+              <RouterLink
+                v-for="s in seasons.seasons"
+                :key="s.series_id"
+                :to="`/watch/${s.series_id}`"
+                class="chip"
+                :class="{ active: s.series_id === series.id }"
+              >
+                {{ s.title || `第${s.index}季` }}
+              </RouterLink>
+            </div>
+          </section>
+        </div>
+
+        <!-- Right: Episode Selector Panel -->
+        <aside class="episodes-panel">
+          <div class="ep-panel-head">
+            <div class="ep-head-left">
+              <h2>选集</h2>
+              <span class="ep-count">
+                {{ currentEpisode ? `${currentEpisode.number} / ` : '' }}{{ episodes.length }} 集
+              </span>
+            </div>
+            <label class="toggle-label">
+              <input v-model="autoNext" type="checkbox" />
+              无缝连播
+            </label>
+          </div>
+
+          <div v-if="episodeChunks.length > 1" class="chunk-tabs h-scroll">
+            <button
+              v-for="(ch, idx) in episodeChunks"
+              :key="ch.label"
+              class="chunk-tab"
+              :class="{ active: activeChunk === idx }"
+              @click="activeChunk = idx"
+            >
+              {{ ch.label }}
+            </button>
+          </div>
+
+          <div class="ep-grid">
+            <button
+              v-for="ep in visibleEpisodes"
+              :key="ep.id"
+              class="ep-btn"
+              :class="{
+                active: currentEpisode?.id === ep.id,
+                disabled: !ep.playable,
+              }"
+              :disabled="!ep.playable"
+              :title="ep.title || `第 ${ep.number} 集`"
+              @click="resumeSeconds = 0; selectEpisode(ep)"
+            >
+              <span class="ep-num">{{ ep.number }}</span>
+              <span v-if="ep.duration_seconds" class="ep-dur">{{ formatDuration(ep.duration_seconds) }}</span>
+            </button>
+          </div>
+        </aside>
+      </div>
+
+      <!-- Related Recommendations -->
+      <section v-if="recommends.length" class="rec-section">
+        <h2 class="rec-title">更多好剧推荐</h2>
+        <div class="drama-grid">
+          <DramaCard
+            v-for="item in recommends"
+            :key="item.id"
+            :id="item.id"
+            :title="item.title"
+            :cover-url="item.cover_url"
+            :episode-count="item.episode_count"
+          />
+        </div>
+      </section>
+    </template>
+  </div>
+</template>
+
+<style scoped>
+.watch-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 340px;
+  gap: 20px;
+  align-items: start;
+}
+
+@media (max-width: 1024px) {
+  .watch-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+.player-column {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.control-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.ctrl-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.btn-active {
+  border-color: var(--accent);
+  color: #fff;
+  background: var(--accent-soft);
+}
+
+.mini-count {
+  font-size: 11px;
+  opacity: 0.8;
+}
+
+.ctrl-btn {
+  height: 32px;
+  padding: 0 11px;
+}
+
+.ctrl-icon-btn {
+  width: 32px;
+  padding: 0;
+}
+
+.ctrl-select {
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text);
+  font-size: 13px;
+  outline: none;
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .control-bar {
+    padding: 10px;
+    gap: 8px;
+  }
+  .ctrl-group {
+    width: 100%;
+    gap: 6px;
+  }
+  .ctrl-select {
+    flex: 1;
+    min-width: 0;
+  }
+  .quality-select {
+    flex: 1.6;
+  }
+}
+
+.info-card {
+  padding: 18px 20px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+}
+
+.info-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.series-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.ep-now {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--accent);
+  margin-left: 8px;
+}
+
+.meta-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-top: 8px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.meta-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.drm-note {
+  color: var(--success);
+}
+
+.tags-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.info-tag {
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  padding: 3px 9px;
+  border-radius: 5px;
+}
+
+.series-desc {
+  margin: 14px 0 0;
+  font-size: 14px;
+  color: var(--text-secondary);
+  line-height: 1.65;
+}
+
+.seasons-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.seasons-label {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.episodes-panel {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 16px;
+  position: sticky;
+  top: calc(var(--header-height) + 16px);
+  max-height: calc(100vh - var(--header-height) - 36px);
+  display: flex;
+  flex-direction: column;
+}
+
+.ep-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.ep-head-left {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.ep-panel-head h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.ep-count {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.chunk-tabs {
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.chunk-tab {
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  white-space: nowrap;
+}
+
+.chunk-tab.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.ep-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+@media (max-width: 1024px) {
+  .episodes-panel {
+    position: static;
+    max-height: none;
+  }
+  .ep-grid {
+    grid-template-columns: repeat(auto-fill, minmax(56px, 1fr));
+  }
+}
+
+.ep-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 4px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid transparent;
+  transition: background-color 0.15s, border-color 0.15s;
+}
+
+.ep-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.ep-btn.active {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+
+.ep-btn.disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.ep-num {
+  font-size: 14px;
+  line-height: 1.2;
+}
+
+.ep-dur {
+  font-size: 10px;
+  opacity: 0.72;
+  margin-top: 2px;
+}
+
+.rec-section {
+  margin-top: 32px;
+}
+
+.rec-title {
+  margin: 0 0 16px;
+  font-size: 18px;
+  font-weight: 700;
+}
+</style>

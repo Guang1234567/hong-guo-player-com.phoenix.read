@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Name=hong-guo-player
+Comment=红果短剧第三方播放器（Wails3）
+# The Exec line includes %u to pass the URL to the application
+Exec=/usr/local/bin/hong-guo-player %u
+Terminal=false
+Type=Application
+Icon=hong-guo-player
+Categories=Utility;
+StartupWMClass=hong-guo-player
+
+ 

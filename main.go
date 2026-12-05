@@ -1,0 +1,241 @@
+// hong-guo-player-com.phoenix.read 是基于 Wails3 框架的红果短剧第三方桌面播放器。
+//
+// 后端协议层（目录 / 搜索 / 详情 / 播放 / 弹幕 / 排行榜 / 媒体与图片代理）与
+// 前端 Vue3 界面、播放器均迁移自 openhongguo-web；
+// Wails3 桌面壳（内嵌前端产物、主窗口、同源 HTTP 服务）参照 HGplayer 的接法。
+//
+// 本文件是应用入口：解析数据目录，组装媒体服务与 API 服务，
+// 把同源 HTTP 处理器挂到 Wails AssetServer（/api 由后端处理，其余交给前端静态资源），
+// 创建主窗口并运行应用。
+package main
+
+import (
+	"embed"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/api"
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/apppath"
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media"
+
+	"github.com/wailsapp/wails/v3/pkg/application"
+)
+
+// Wails 使用 Go 的 embed 把前端产物嵌入二进制。
+// frontend/dist 下的所有文件都会被嵌入并由 AssetServer 提供。
+//
+//go:embed all:frontend/dist
+var frontendAssets embed.FS
+
+// app 聚合应用运行期依赖，供同源 HTTP 处理器与各服务使用。
+type app struct {
+	dirs     apppath.Dirs
+	logger   *log.Logger
+	apiSrv   *api.Server
+	mediaSvc *media.Service
+}
+
+func main() {
+	a, err := newApp()
+	if err != nil {
+		log.Fatalf("初始化失败: %v", err)
+	}
+
+	handler := a.assetHandler()
+
+	// 除桌面窗口外，再开放一个同源 HTTP 服务，便于用系统浏览器（含局域网内
+	// 其它设备）访问同一套前端与 /api 后端。默认监听 127.0.0.1:8080；
+	// 可用 HGPP_WEB_ADDR 覆盖（如需监听所有网卡设为 0.0.0.0:8080），
+	// 设为 "-" 则关闭该浏览器访问服务。
+	webAddr := envOr("HGPP_WEB_ADDR", "127.0.0.1:8080")
+	if webAddr != "-" {
+		go serveHTTP(webAddr, handler)
+	}
+
+	w := application.New(application.Options{
+		Name:        "hong-guo-player",
+		Description: "红果短剧第三方播放器（Wails3）",
+		Assets: application.AssetOptions{
+			// 同源路由：/api 由后端服务处理，其余路径交由前端静态资源（含 SPA 历史回退）。
+			Handler: handler,
+		},
+		Windows: application.WindowsOptions{
+			AdditionalBrowserArgs: debugBrowserArgs(),
+		},
+		Mac: application.MacOptions{
+			ApplicationShouldTerminateAfterLastWindowClosed: true,
+		},
+	})
+
+	// 主窗口：加载同源根路径。
+	w.Window.NewWithOptions(application.WebviewWindowOptions{
+		Title:            "红果短剧",
+		Width:            1280,
+		Height:           800,
+		MinWidth:         960,
+		MinHeight:        640,
+		BackgroundColour: application.NewRGB(17, 19, 24),
+		URL:              "/",
+	})
+
+	if err := w.Run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// newApp 初始化数据目录、媒体服务与 API 服务。
+func newApp() (*app, error) {
+	dirs, err := apppath.Resolve()
+	if err != nil {
+		return nil, err
+	}
+	if err := dirs.Ensure(); err != nil {
+		return nil, err
+	}
+
+	logger := log.New(os.Stdout, "[hong-guo-player] ", log.LstdFlags)
+
+	mediaSvc, err := media.NewService(media.Config{
+		CacheDir:   filepath.Join(dirs.Data, "media-cache"),
+		MaxCacheMB: envInt64("HGPP_CACHE_MAX_MB", 512),
+		FFmpegPath: envOr("HGPP_FFMPEG_PATH", ""),
+		Logger:     logger,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	apiSrv, err := api.NewServer(api.Config{
+		ProfilePath:  filepath.Join(dirs.Data, "anonymous.json"),
+		SettingsPath: filepath.Join(dirs.Data, "settings.json"),
+		SignerURL:    envOr("HGPP_SIGNER_URL", ""),
+		SignerToken:  envOr("HGPP_SIGNER_TOKEN", ""),
+		DeviceResets: int(envInt64("HGPP_DEVICE_RESETS", 3)),
+		Media:        mediaSvc,
+		Logger:       logger,
+	})
+	if err != nil {
+		return nil, err
+	}
+	// 启动后异步预热默认频道与榜单，首屏访问更接近瞬时。
+	apiSrv.Warmup()
+
+	return &app{dirs: dirs, logger: logger, apiSrv: apiSrv, mediaSvc: mediaSvc}, nil
+}
+
+// assetHandler 组装前端静态资源 + 同源 /api 的 Handler。
+func (a *app) assetHandler() http.Handler {
+	mux := http.NewServeMux()
+	a.apiSrv.RegisterRoutes(mux)
+	// 未匹配 /api 的路径交回 SPA 处理器（内嵌前端 + 历史路由回退）。
+	mux.Handle("/", spaHandler())
+	return withLogging(mux, a.logger)
+}
+
+// spaHandler 从嵌入的 frontend/dist 提供前端产物；对非静态资源的前端路由
+// 回退到 index.html（vue-router history 模式）。
+func spaHandler() http.Handler {
+	sub, err := fs.Sub(frontendAssets, "frontend/dist")
+	if err != nil {
+		panic(err)
+	}
+	fileServer := http.FileServer(http.FS(sub))
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			http.NotFound(w, r)
+			return
+		}
+		clean := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+		if clean == "" {
+			clean = "index.html"
+		}
+		if f, openErr := sub.Open(clean); openErr == nil {
+			info, statErr := f.Stat()
+			_ = f.Close()
+			if statErr == nil && !info.IsDir() {
+				if strings.HasPrefix(clean, "assets/") {
+					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				}
+				fileServer.ServeHTTP(w, r)
+				return
+			}
+		}
+
+		data, readErr := fs.ReadFile(sub, "index.html")
+		if readErr != nil {
+			http.Error(w, "前端产物尚未构建：请先在 frontend 目录执行 npm run build", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write(data)
+	})
+}
+
+// serveHTTP 以标准 HTTP 服务承载与桌面窗口相同的同源 handler，
+// 使前端也能用系统浏览器（含局域网内其它设备）访问；/api 复用同一后端代码。
+func serveHTTP(addr string, handler http.Handler) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Printf("浏览器访问服务启动失败（%s）: %v", addr, err)
+		return
+	}
+	log.Printf("浏览器访问: http://%s", ln.Addr())
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+		log.Printf("浏览器访问服务退出: %v", err)
+	}
+}
+
+// withLogging 记录 /api 请求的访问日志，不改动响应体。
+func withLogging(next http.Handler, logger *log.Logger) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			logger.Printf("%s %s -> %s", r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
+		}
+	})
+}
+
+// debugBrowserArgs 在开发模式（wails3 dev 会设置 FRONTEND_DEVSERVER_URL）
+// 为 WebView2 打开远程调试端口；生产构建不设置该变量，因此不带调试端口。
+func debugBrowserArgs() []string {
+	if os.Getenv("FRONTEND_DEVSERVER_URL") == "" {
+		return nil
+	}
+	port := os.Getenv("HGPP_DEBUG_PORT")
+	if port == "" {
+		port = "9222"
+	}
+	return []string{"--remote-debugging-port=" + port}
+}
+
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envInt64(key string, fallback int64) int64 {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			return n
+		}
+	}
+	return fallback
+}

@@ -1,0 +1,41 @@
+# Wails 构建产物
+.task
+bin
+*.exe
+frontend/dist
+frontend/node_modules
+frontend/bindings
+
+# 平台构建临时产物
+build/linux/appimage/build
+build/windows/nsis/MicrosoftEdgeWebview2Setup.exe
+build/ios/xcode/overlay.json
+build/ios/xcode/gen/
+build/android/overlay.json
+build/android/gen/
+build/android/.gradle/
+
+# 本地运行数据：匿名设备档案、设置、媒体/图片缓存
+data/
+media-cache/
+anonymous.json
+settings.json
+*.mp4
+*.heic
+*.heif
+*.tmp
+
+# 日志
+*.log
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+
+# 发布产物
+release/

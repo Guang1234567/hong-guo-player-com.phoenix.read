@@ -1,0 +1,15 @@
+{
+	"fixed": {
+		"file_version": "1.0.0"
+	},
+	"info": {
+		"0409": {
+			"ProductVersion": "1.0.0",
+			"CompanyName": "Guang1234567",
+			"FileDescription": "红果短剧第三方播放器（Wails3）",
+			"LegalCopyright": "© 2026, Guang1234567",
+			"ProductName": "hong-guo-player",
+			"Comments": "红果短剧第三方桌面播放器"
+		}
+	}
+}

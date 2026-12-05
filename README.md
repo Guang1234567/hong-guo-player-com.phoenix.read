@@ -2,14 +2,14 @@
 
 基于 **Wails3** 框架的红果短剧第三方桌面播放器。
 
-- **前端界面 / 播放器 / 后端业务接口**：迁移自
-  [meimingqi222/openhongguo-web](https://github.com/meimingqi222/openhongguo-web)。
+- **前端界面 / 播放器 / 后端业务接口**：
+  迁移自[meimingqi222/openhongguo-web](https://github.com/meimingqi222/openhongguo-web)。
   技术栈为 Vue3 + Vite + 原生 fetch，完整保留目录、搜索、筛选、榜单、人物、剧集、播放、
   弹幕，以及图片 / 流媒体代理等功能。
-- **Wails3 桌面壳接法**：参照
-  [`rizxfrog/HGplayer`](https://github.com/rizxfrog/HGplayer)，涵盖内嵌前端产物、主窗口、
+- **Wails3 桌面壳接法**：
+  参照[`rizxfrog/HGplayer`](https://github.com/rizxfrog/HGplayer)，涵盖内嵌前端产物、主窗口、
   同源 HTTP 服务、数据目录解析与 Windows 打包骨架。
-- **协议 SDK**：以 vendored 形式置于
+- **协议 SDK**：
   [Guang1234567/openhongguo forked from meimingqi222/openhongguo](https://github.com/Guang1234567/openhongguo)，包含上游社区的兼容性修复；`go.mod` 通过 `replace` 引用。
 
 > 本项目仅用于学习与个人研究，使用请遵守对应平台的用户协议及相关法律法规。

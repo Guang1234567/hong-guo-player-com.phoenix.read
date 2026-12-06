@@ -37,10 +37,11 @@ var frontendAssets embed.FS
 
 // app 聚合应用运行期依赖，供同源 HTTP 处理器与各服务使用。
 type app struct {
-	dirs     apppath.Dirs
-	logger   *log.Logger
-	apiSrv   *api.Server
-	mediaSvc *media.Service
+	dirs           apppath.Dirs
+	logger         *log.Logger
+	apiSrv         *api.Server
+	mediaSvc       *media.Service
+	webviewDataDir string
 }
 
 func main() {
@@ -69,6 +70,7 @@ func main() {
 		},
 		Windows: application.WindowsOptions{
 			AdditionalBrowserArgs: debugBrowserArgs(),
+			WebviewUserDataPath:   a.webviewDataDir,
 		},
 		Mac: application.MacOptions{
 			ApplicationShouldTerminateAfterLastWindowClosed: true,
@@ -101,6 +103,13 @@ func newApp() (*app, error) {
 		return nil, err
 	}
 
+	// WebView2 用户数据目录（localStorage / 网站缓存等），统一放在应用数据根目录下，
+	// 避免落到默认的 %APPDATA%\<exe名> 目录。WebView2 会在该目录内自建 EBWebView。
+	webviewDataDir := filepath.Join(dirs.Base, "frontend")
+	if err := os.MkdirAll(webviewDataDir, 0o755); err != nil {
+		return nil, err
+	}
+
 	logger := log.New(os.Stdout, "[hong-guo-player] ", log.LstdFlags)
 
 	mediaSvc, err := media.NewService(media.Config{
@@ -128,7 +137,13 @@ func newApp() (*app, error) {
 	// 启动后异步预热默认频道与榜单，首屏访问更接近瞬时。
 	apiSrv.Warmup()
 
-	return &app{dirs: dirs, logger: logger, apiSrv: apiSrv, mediaSvc: mediaSvc}, nil
+	return &app{
+		dirs:           dirs,
+		logger:         logger,
+		apiSrv:         apiSrv,
+		mediaSvc:       mediaSvc,
+		webviewDataDir: webviewDataDir,
+	}, nil
 }
 
 // assetHandler 组装前端静态资源 + 同源 /api 的 Handler。

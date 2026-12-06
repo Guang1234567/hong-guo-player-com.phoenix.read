@@ -124,8 +124,11 @@ wails3 task package INSTALL_SCOPE=user
 
 - Windows：`%APPDATA%\hong-guo-player-com.phoenix.read\`
 - macOS / Linux：`~/.hong-guo-player-com.phoenix.read/`
-- 其中 `data/` 存放匿名设备档案（`anonymous.json`）、设置（`settings.json`）与媒体缓存；
-  可通过 `HGPP_DATA_DIR` 覆盖。
+- 目录布局：
+  - `backend/data/`：匿名设备档案（`anonymous.json`）、设置（`settings.json`）与媒体缓存（`media-cache/`）
+  - `backend/logs/`：日志
+  - `frontend/`：WebView2 用户数据（`EBWebView`，含 localStorage）
+- 数据根目录可通过 `HGPP_DATA_DIR` 覆盖。
 
 ## 接口概览（`/api`）
 

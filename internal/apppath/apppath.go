@@ -13,6 +13,8 @@ import (
 type Dirs struct {
 	// Base 是应用数据根目录。
 	Base string
+	// Backend 是后端数据根目录（业务数据与日志均归其下）。
+	Backend string
 	// Data 是业务数据目录（设备身份、设置、媒体缓存）。
 	Data string
 	// Logs 是日志目录。
@@ -23,6 +25,7 @@ type Dirs struct {
 //
 // 优先使用 HGPP_DATA_DIR 环境变量（便于测试与自定义），
 // 否则使用系统用户数据目录下的应用子目录（开发态与打包态一致）。
+// 目录布局：<Base>/backend/{data,logs} 归后端，<Base>/frontend 归 WebView2。
 func Resolve() (Dirs, error) {
 	base := os.Getenv("HGPP_DATA_DIR")
 	if base == "" {
@@ -32,16 +35,18 @@ func Resolve() (Dirs, error) {
 	if err != nil {
 		return Dirs{}, err
 	}
+	backend := filepath.Join(abs, "backend")
 	return Dirs{
-		Base: abs,
-		Data: filepath.Join(abs, "data"),
-		Logs: filepath.Join(abs, "logs"),
+		Base:    abs,
+		Backend: backend,
+		Data:    filepath.Join(backend, "data"),
+		Logs:    filepath.Join(backend, "logs"),
 	}, nil
 }
 
 // Ensure 创建所有数据目录。
 func (d Dirs) Ensure() error {
-	for _, dir := range []string{d.Base, d.Data, d.Logs} {
+	for _, dir := range []string{d.Base, d.Backend, d.Data, d.Logs} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}

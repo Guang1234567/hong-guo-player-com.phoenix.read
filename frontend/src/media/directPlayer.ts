@@ -5,6 +5,7 @@
 // Zero server video bandwidth, zero server ffmpeg load, instant native seeking.
 
 import type { StreamOption } from '@/api/client'
+import { isUnsupportedCodec } from '@/api/client'
 import { createCencDecryptor, type CencDecryptor } from './aesCtr'
 import {
   buildInitSegment,
@@ -78,6 +79,8 @@ export class DirectCencSession {
 
   static canAttempt(stream: StreamOption): boolean {
     if (!stream.direct_url) return false
+    // Private App codec (bytevc2) has no decoder in the browser MSE either
+    if (isUnsupportedCodec(stream.codec)) return false
     // Separate-audio DASH titles cannot be remuxed from a single MP4 URL
     if (stream.has_separate_audio) return false
     return true

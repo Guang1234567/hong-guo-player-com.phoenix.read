@@ -2,6 +2,7 @@
 import { ref, onMounted, onBeforeUnmount } from 'vue'
 import NavBar from '@/components/NavBar.vue'
 import { api, formatBytes, type ServerStatus } from '@/api/client'
+import { initRuntimeStatus } from '@/stores/runtime'
 import { RefreshCw, Trash2, X, CheckCircle2, AlertTriangle } from 'lucide-vue-next'
 
 const settingsOpen = ref(false)
@@ -12,7 +13,11 @@ function onGlobalKeydown(e: KeyboardEvent) {
   }
 }
 
-onMounted(() => window.addEventListener('keydown', onGlobalKeydown))
+onMounted(() => {
+  window.addEventListener('keydown', onGlobalKeydown)
+  // 启动时探测一次 ffmpeg 可用性，结果全局缓存
+  initRuntimeStatus()
+})
 onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKeydown))
 const status = ref<ServerStatus | null>(null)
 const statusLoading = ref(false)

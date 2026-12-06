@@ -53,10 +53,10 @@ func main() {
 	handler := a.assetHandler()
 
 	// 除桌面窗口外，再开放一个同源 HTTP 服务，便于用系统浏览器（含局域网内
-	// 其它设备）访问同一套前端与 /api 后端。默认监听 127.0.0.1:8080；
-	// 可用 HGPP_WEB_ADDR 覆盖（如需监听所有网卡设为 0.0.0.0:8080），
+	// 其它设备）访问同一套前端与 /api 后端。默认监听 127.0.0.1:7788；
+	// 可用 HGPP_WEB_ADDR 覆盖（如需监听所有网卡设为 0.0.0.0:7788），
 	// 设为 "-" 则关闭该浏览器访问服务。
-	webAddr := envOr("HGPP_WEB_ADDR", "127.0.0.1:8080")
+	webAddr := envOr("HGPP_WEB_ADDR", "0.0.0.0:7788")
 	if webAddr != "-" {
 		go serveHTTP(webAddr, handler)
 	}

@@ -3,6 +3,7 @@ import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import type { Episode, StreamOption, Danmaku } from '@/api/client'
 import { formatDuration } from '@/api/client'
 import { prefsStore } from '@/stores/prefs'
+import { runtimeStore } from '@/stores/runtime'
 import { DirectCencSession } from '@/media/directPlayer'
 import DanmakuLayer from '@/components/DanmakuLayer.vue'
 import {
@@ -212,8 +213,13 @@ async function loadIntoSlot(slot: 0 | 1, stream: StreamOption, startSec: number,
     el.muted = true
   }
 
-  // Primary path: Direct CDN Range fetch + browser-local AES-CTR + MSE (0 server bandwidth & 0 ffmpeg)
-  if (DirectCencSession.canAttempt(stream)) {
+  // Path selection:
+  //  - proxy (default): server-side ffmpeg decrypt -> plaintext stream via /api/stream/{token}
+  //  - direct: browser-local CENC decrypt + MSE (0 server bandwidth & 0 ffmpeg)
+  // ffmpeg 不可用时拦截残留的 proxy 偏好，不走后端代理流。
+  const ffmpegOk = runtimeStore.value.ffmpegAvailable !== false
+  const preferProxy = prefsStore.playbackMode === 'proxy' && ffmpegOk
+  if (!preferProxy && DirectCencSession.canAttempt(stream)) {
     const session = new DirectCencSession(el, stream)
     slotDirect[slot] = session
     try {

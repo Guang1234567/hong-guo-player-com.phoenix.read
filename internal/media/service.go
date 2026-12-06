@@ -29,22 +29,23 @@ import (
 // DirectURL/BackupURL/AudioURL/KeyHex allow the browser to fetch directly from
 // upstream CDN (CORS *) and decrypt locally via WebCrypto/MSE with zero server bandwidth.
 type StreamOption struct {
-	Token       string `json:"token"`
-	Definition  string `json:"definition"`
-	Quality     string `json:"quality,omitempty"`
-	Codec       string `json:"codec,omitempty"`
-	Width       int    `json:"width,omitempty"`
-	Height      int    `json:"height,omitempty"`
-	Bitrate     int64  `json:"bitrate,omitempty"`
-	Size        int64  `json:"size,omitempty"`
-	Protected   bool   `json:"protected"`
-	HasAudio    bool   `json:"has_separate_audio,omitempty"`
-	DirectURL   string `json:"direct_url,omitempty"`
-	BackupURL   string `json:"backup_url,omitempty"`
-	AudioURL    string `json:"audio_url,omitempty"`
-	KeyHex      string `json:"key_hex,omitempty"`
-	PlayURL     string `json:"play_url"`
-	DownloadURL string `json:"download_url"`
+	Token          string `json:"token"`
+	Definition     string `json:"definition"`
+	Quality        string `json:"quality,omitempty"`
+	Codec          string `json:"codec,omitempty"`
+	Width          int    `json:"width,omitempty"`
+	Height         int    `json:"height,omitempty"`
+	Bitrate        int64  `json:"bitrate,omitempty"`
+	Size           int64  `json:"size,omitempty"`
+	Protected      bool   `json:"protected"`
+	ProxySupported bool   `json:"proxy_supported"`
+	HasAudio       bool   `json:"has_separate_audio,omitempty"`
+	DirectURL      string `json:"direct_url,omitempty"`
+	BackupURL      string `json:"backup_url,omitempty"`
+	AudioURL       string `json:"audio_url,omitempty"`
+	KeyHex         string `json:"key_hex,omitempty"`
+	PlayURL        string `json:"play_url"`
+	DownloadURL    string `json:"download_url"`
 }
 
 // PlaybackInfo is returned to the frontend for one episode.
@@ -60,17 +61,17 @@ type PlaybackInfo struct {
 }
 
 type streamEntry struct {
-	token       string
-	episodeID   string
-	definition  string
-	codec       string
-	url         string
-	backupURL   string
-	audioURL    string
-	keyHex      string
-	protected   bool
-	expiresAt   time.Time
-	createdAt   time.Time
+	token      string
+	episodeID  string
+	definition string
+	codec      string
+	url        string
+	backupURL  string
+	audioURL   string
+	keyHex     string
+	protected  bool
+	expiresAt  time.Time
+	createdAt  time.Time
 }
 
 type playbackCacheEntry struct {
@@ -115,6 +116,11 @@ type Config struct {
 
 // NewService creates a new media service.
 func NewService(cfg Config) (*Service, error) {
+	logger := cfg.Logger
+	if logger == nil {
+		logger = log.Default()
+	}
+
 	if cfg.CacheDir == "" {
 		cfg.CacheDir = filepath.Join(os.TempDir(), "hong-guo-player-cache")
 	}
@@ -127,16 +133,23 @@ func NewService(cfg Config) (*Service, error) {
 	if cfg.MaxConcurrent <= 0 {
 		cfg.MaxConcurrent = 4
 	}
+
 	ffmpegPath := strings.TrimSpace(cfg.FFmpegPath)
-	if ffmpegPath == "" {
+	logger.Printf("$env:HGPP_FFMPEG_PATH == '%s'", ffmpegPath)
+	if ffmpegPath == "" || func() bool { _, err := os.Stat(ffmpegPath); return os.IsNotExist(err) }() {
 		if p, err := exec.LookPath("ffmpeg"); err == nil {
+			logger.Printf("ffmpeg found in $env:PATH : %s", p)
 			ffmpegPath = p
+		} else {
+			logger.Printf("ffmpeg not found in $env:PATH !")
+			// $env:HGPP_FFMPEG_PATH = "随便写,如 789"
+			// 此时需要把 ffmpegPath = 置空字符串，表示未找到 ffmpeg
+			ffmpegPath = ""
+			//return nil, fmt.Errorf("ffmpeg not found")
 		}
 	}
-	logger := cfg.Logger
-	if logger == nil {
-		logger = log.Default()
-	}
+
+	logger.Printf("final ffmpeg : %s", ffmpegPath)
 
 	s := &Service{
 		cacheDir:      cfg.CacheDir,
@@ -259,7 +272,7 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID str
 	exp := now.Add(25 * time.Minute)
 	if pb.ExpiresAt > 0 {
 		upstreamExp := time.Unix(pb.ExpiresAt, 0).Add(-90 * time.Second)
-		if upstreamExp.After(now.Add(2 * time.Minute)) && upstreamExp.Before(exp) {
+		if upstreamExp.After(now.Add(2*time.Minute)) && upstreamExp.Before(exp) {
 			exp = upstreamExp
 		}
 	}
@@ -294,25 +307,33 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID str
 		}
 		entries = append(entries, entry)
 		options = append(options, StreamOption{
-			Token:       tok,
-			Definition:  def,
-			Quality:     st.Quality,
-			Codec:       st.Codec,
-			Width:       st.Width,
-			Height:      st.Height,
-			Bitrate:     st.Bitrate,
-			Size:        st.Size,
-			Protected:   protected,
-			HasAudio:    pb.AudioURL != "",
-			DirectURL:   st.URL,
-			BackupURL:   st.BackupURL,
-			AudioURL:    pb.AudioURL,
-			KeyHex:      keyHex,
-			PlayURL:     "/api/stream/" + tok,
-			DownloadURL: "/api/stream/" + tok + "?download=1",
+			Token:          tok,
+			Definition:     def,
+			Quality:        st.Quality,
+			Codec:          st.Codec,
+			Width:          st.Width,
+			Height:         st.Height,
+			Bitrate:        st.Bitrate,
+			Size:           st.Size,
+			Protected:      protected,
+			ProxySupported: !isUnsupportedCodec(st.Codec),
+			HasAudio:       pb.AudioURL != "",
+			DirectURL:      st.URL,
+			BackupURL:      st.BackupURL,
+			AudioURL:       pb.AudioURL,
+			KeyHex:         keyHex,
+			PlayURL:        "/api/stream/" + tok,
+			DownloadURL:    "/api/stream/" + tok + "?download=1",
 		})
 	}
 
+	defaultToken := options[0].Token
+	for _, opt := range options {
+		if opt.ProxySupported {
+			defaultToken = opt.Token
+			break
+		}
+	}
 	info := &PlaybackInfo{
 		EpisodeID:       pb.EpisodeID,
 		VideoID:         pb.VideoID,
@@ -320,7 +341,7 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID str
 		ExpiresAt:       pb.ExpiresAt,
 		Protected:       pb.Protected,
 		FFmpegAvailable: s.FFmpegAvailable(),
-		DefaultToken:    options[0].Token,
+		DefaultToken:    defaultToken,
 		Streams:         options,
 	}
 
@@ -356,6 +377,11 @@ func (s *Service) ServeStream(w http.ResponseWriter, r *http.Request, token stri
 		filename = fmt.Sprintf("episode_%s_%s.mp4", entry.episodeID, entry.definition)
 	} else if !strings.HasSuffix(strings.ToLower(filename), ".mp4") {
 		filename += ".mp4"
+	}
+
+	if isUnsupportedCodec(entry.codec) {
+		http.Error(w, "该清晰度为私有编码(bytevc2)，暂不支持播放，请切换其他清晰度", http.StatusNotImplemented)
+		return
 	}
 
 	needsFFmpeg := (entry.protected && entry.keyHex != "") || entry.audioURL != ""
@@ -454,6 +480,8 @@ func (s *Service) streamDecryptedLive(w http.ResponseWriter, r *http.Request, en
 			args = append(args,
 				"-rw_timeout", "15000000",
 				"-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
+				// ffmpeg 自带 openssl CA 校验上游 CDN 证书链常失败，自用第三方播放器跳过校验。
+				"-tls_verify", "0",
 				"-user_agent", "Mozilla/5.0 (Linux; Android 14)",
 			)
 		}
@@ -722,7 +750,7 @@ func (s *Service) runFFmpegDecrypt(ctx context.Context, entry *streamEntry, fina
 	var lastErr error
 	for _, src := range urls {
 		tmpPath := finalPath + "." + randomToken()[:8] + ".tmp.mp4"
-		args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y"}
+		args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-tls_verify", "0"}
 		if entry.protected && entry.keyHex != "" {
 			args = append(args, "-decryption_key", entry.keyHex)
 		}
@@ -860,7 +888,20 @@ func streamRank(s model.Stream) int {
 	return s.Width
 }
 
+// isUnsupportedCodec reports whether a stream carries a private App-side codec
+// (bytevc2 / bvc2) that neither FFmpeg nor the browser exposes a decoder for.
+// Such streams cannot be remuxed by the backend proxy nor played via MSE, so the
+// caller must fall back to another quality. device_level=1 normally avoids this,
+// but the server still occasionally serves bytevc2 for lower resolutions.
+func isUnsupportedCodec(codec string) bool {
+	c := strings.ToLower(strings.TrimSpace(codec))
+	return strings.Contains(c, "bvc2") || strings.Contains(c, "bytevc2")
+}
+
 func codecPreference(codec string) int {
+	if isUnsupportedCodec(codec) {
+		return 0
+	}
 	c := strings.ToLower(codec)
 	switch {
 	case strings.Contains(c, "264"), strings.Contains(c, "avc"):

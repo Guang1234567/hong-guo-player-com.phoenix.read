@@ -244,6 +244,7 @@ export interface StreamOption {
   bitrate?: number
   size?: number
   protected: boolean
+  proxy_supported?: boolean
   has_separate_audio?: boolean
   direct_url?: string
   backup_url?: string
@@ -404,6 +405,23 @@ export function formatBytes(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
   return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`
+}
+
+/**
+ * bytevc2/bvc2 是服务端下发的私有 App 解码编码，浏览器 MSE 与后端 ffmpeg
+ * 都没有对应解码器，两种播放模式都无法解码，需要回退到其他清晰度。
+ */
+export function isUnsupportedCodec(codec?: string): boolean {
+  const c = (codec || '').toLowerCase()
+  return c.includes('bvc2') || c.includes('bytevc2')
+}
+
+export function streamPlayable(stream: StreamOption | null | undefined): boolean {
+  if (!stream) return false
+  if (isUnsupportedCodec(stream.codec)) return false
+  // 后端显式标记不可代理时同样视为不可播
+  if (stream.proxy_supported === false) return false
+  return true
 }
 
 export function proxyImg(url?: string): string {

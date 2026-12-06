@@ -12,9 +12,11 @@ import {
   type Album,
   type SeriesSummary,
   type Danmaku,
+  streamPlayable,
 } from '@/api/client'
 import { libraryStore } from '@/stores/history'
-import { prefsStore } from '@/stores/prefs'
+import { prefsStore, type PlaybackMode } from '@/stores/prefs'
+import { runtimeStore } from '@/stores/runtime'
 import SeamlessPlayer from '@/components/SeamlessPlayer.vue'
 import DramaCard from '@/components/DramaCard.vue'
 import {
@@ -115,11 +117,13 @@ const nextEpisode = computed<Episode | null>(() => {
 
 function pickMatchingStream(info: PlaybackInfo | null): StreamOption | null {
   if (!info?.streams?.length) return null
+  const playable = info.streams.filter(streamPlayable)
+  const pool = playable.length ? playable : info.streams
   if (prefsStore.preferredDefinition) {
-    const matched = info.streams.find((s) => s.definition === prefsStore.preferredDefinition)
+    const matched = pool.find((s) => s.definition === prefsStore.preferredDefinition)
     if (matched) return matched
   }
-  return info.streams.find((s) => s.token === info.default_token) || info.streams[0]
+  return pool.find((s) => s.token === info.default_token) || pool[0]
 }
 
 const activeStream = computed<StreamOption | null>(() => {
@@ -307,11 +311,25 @@ async function handlePreloadNext() {
 function switchQuality(token: string) {
   if (token === selectedToken.value) return
   const st = playback.value?.streams.find((s) => s.token === token)
+  if (st && !streamPlayable(st)) {
+    playError.value = '该清晰度为私有编码，暂不支持播放，请选择其他清晰度'
+    return
+  }
   if (st?.definition) {
     prefsStore.preferredDefinition = st.definition
   }
   resumeSeconds.value = playerRef.value?.getCurrentTime() || 0
   selectedToken.value = token
+}
+
+function switchPlaybackMode(mode: PlaybackMode) {
+  if (prefsStore.playbackMode === mode) return
+  prefsStore.playbackMode = mode
+  // Reload the current episode through the newly chosen path, keeping resume position
+  if (currentEpisode.value) {
+    resumeSeconds.value = playerRef.value?.getCurrentTime() || 0
+    selectEpisode(currentEpisode.value, true)
+  }
 }
 
 function goPrev() {
@@ -455,8 +473,14 @@ onBeforeUnmount(() => {
                 :value="selectedToken"
                 @change="switchQuality(($event.target as HTMLSelectElement).value)"
               >
-                <option v-for="s in playback.streams" :key="s.token" :value="s.token">
-                  {{ s.definition }}{{ s.codec ? ` · ${s.codec === 'bytevc1' ? 'HEVC' : s.codec}` : '' }}
+                <option
+                  v-for="s in playback.streams"
+                  :key="s.token"
+                  :value="s.token"
+                  :disabled="!streamPlayable(s)"
+                >
+                  {{ s.definition }}
+                  {{ streamPlayable(s) ? (s.codec ? ` · ${s.codec === 'bytevc1' ? 'HEVC' : s.codec}` : '') : ' · 暂不可播' }}
                 </option>
               </select>
 
@@ -471,6 +495,18 @@ onBeforeUnmount(() => {
                 <option :value="1.25">1.25x</option>
                 <option :value="1.5">1.5x</option>
                 <option :value="2">2.0x</option>
+              </select>
+
+              <select
+                v-if="runtimeStore.ffmpegAvailable !== false"
+                class="ctrl-select"
+                aria-label="播放模式"
+                :value="prefsStore.playbackMode"
+                title="后端代理：ffmpeg 解密后推明文流；前端直连：浏览器本地解密"
+                @change="switchPlaybackMode(($event.target as HTMLSelectElement).value as PlaybackMode)"
+              >
+                <option value="proxy">后端代理</option>
+                <option value="direct">前端直连</option>
               </select>
 
               <a

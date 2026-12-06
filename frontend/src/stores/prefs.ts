@@ -1,5 +1,7 @@
 import { reactive, watch } from 'vue'
 
+export type PlaybackMode = 'proxy' | 'direct'
+
 export interface PlayerPrefs {
   volume: number
   muted: boolean
@@ -7,6 +9,7 @@ export interface PlayerPrefs {
   danmakuEnabled: boolean
   autoNext: boolean
   preferredDefinition: string
+  playbackMode: PlaybackMode
 }
 
 const PREFS_KEY = 'ohg_player_prefs_v1'
@@ -18,6 +21,8 @@ const defaults: PlayerPrefs = {
   danmakuEnabled: true,
   autoNext: true,
   preferredDefinition: '',
+  // Default: server-side ffmpeg decrypt -> plaintext stream to <video> (path 1)
+  playbackMode: 'proxy',
 }
 
 function loadPrefs(): PlayerPrefs {
@@ -38,6 +43,7 @@ function loadPrefs(): PlayerPrefs {
       autoNext: typeof parsed.autoNext === 'boolean' ? parsed.autoNext : defaults.autoNext,
       preferredDefinition:
         typeof parsed.preferredDefinition === 'string' ? parsed.preferredDefinition : defaults.preferredDefinition,
+      playbackMode: parsed.playbackMode === 'direct' ? 'direct' : 'proxy',
     }
   } catch {
     return { ...defaults }

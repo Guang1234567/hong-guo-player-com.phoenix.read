@@ -13,6 +13,7 @@ import {
   type SeriesSummary,
   type Danmaku,
   streamPlayable,
+  streamNeedsFFmpeg,
 } from '@/api/client'
 import { libraryStore } from '@/stores/history'
 import { prefsStore, type PlaybackMode } from '@/stores/prefs'
@@ -153,6 +154,13 @@ const downloadHref = computed(() => {
   const name = `${series.value.title}_第${currentEpisode.value.number}集_${activeStream.value.definition}.mp4`
   return `${activeStream.value.download_url}&name=${encodeURIComponent(name)}`
 })
+
+// ffmpeg 是否可用；未知状态（null）不锁死
+const ffmpegOk = computed(() => runtimeStore.value.ffmpegAvailable !== false)
+// 当前流是否必须依赖 ffmpeg（加密带 key / 音视频分离）；明文片为 false
+const currentNeedsFFmpeg = computed(() => streamNeedsFFmpeg(activeStream.value))
+// 下载按钮禁用：ffmpeg 不可用 且 当前流需要 ffmpeg；明文片缺 ffmpeg 仍可透传下载
+const downloadDisabled = computed(() => !ffmpegOk.value && currentNeedsFFmpeg.value)
 
 let lastSavedAt = 0
 
@@ -510,7 +518,7 @@ onBeforeUnmount(() => {
               </select>
 
               <a
-                v-if="downloadHref"
+                v-if="downloadHref && !downloadDisabled"
                 :href="downloadHref"
                 class="btn btn-sm ctrl-btn"
                 title="下载当前分集（已自动解密为明文 MP4）"
@@ -518,6 +526,15 @@ onBeforeUnmount(() => {
                 <Download :size="14" />
                 下载
               </a>
+              <button
+                v-else-if="downloadHref"
+                disabled
+                class="btn btn-sm ctrl-btn"
+                title="该分集需 ffmpeg 解密/合并，服务端未安装 ffmpeg，暂不支持下载"
+              >
+                <Download :size="14" />
+                下载（需安装 ffmpeg）
+              </button>
 
               <button
                 v-if="currentEpisode"

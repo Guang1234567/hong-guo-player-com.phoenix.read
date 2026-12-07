@@ -424,6 +424,16 @@ export function streamPlayable(stream: StreamOption | null | undefined): boolean
   return true
 }
 
+/**
+ * 该流是否必须经过服务端 ffmpeg：CENC 加密带 key，或音视频分离需合并。
+ * 明文单文件可由后端直接透传（proxyClearStream），不依赖 ffmpeg。
+ * 口径与后端 service.go 的 needsFFmpeg 判定保持一致。
+ */
+export function streamNeedsFFmpeg(stream: StreamOption | null | undefined): boolean {
+  if (!stream) return false
+  return (stream.protected && !!stream.key_hex) || !!stream.audio_url
+}
+
 export function proxyImg(url?: string): string {
   if (!url) return ''
   if (url.startsWith('/api/img')) return url

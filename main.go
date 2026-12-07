@@ -86,6 +86,9 @@ func main() {
 		MinHeight:        640,
 		BackgroundColour: application.NewRGB(17, 19, 24),
 		URL:              "/",
+		// release 构建（-tags production）下关闭 WebView2 默认右键菜单；
+		// dev 构建 isDebugMode=true，框架会强制保留右键便于调试。
+		DefaultContextMenuDisabled: true,
 	})
 
 	if err := w.Run(); err != nil {

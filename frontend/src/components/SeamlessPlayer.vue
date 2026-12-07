@@ -105,6 +105,7 @@ let toastTimer: ReturnType<typeof setTimeout> | null = null
 let clickTimer: ReturnType<typeof setTimeout> | null = null
 let holdRightTimer: ReturnType<typeof setTimeout> | null = null
 let wheelResetTimer: ReturnType<typeof setTimeout> | null = null
+let bufferingWatchdog: ReturnType<typeof setTimeout> | null = null
 let wheelAccum = 0
 let wheelCooldownUntil = 0
 let pendingResumeSec = 0
@@ -112,6 +113,10 @@ let lastTouchTapAt = 0
 let touchStartY = 0
 let touchStartX = 0
 let touchMoved = false
+// 缓冲饥饿看门狗：进入播放后若长时间回不到 playing，自动降级，避免永久转圈
+const BUFFER_WATCHDOG_MS = 9000
+let recovering = false
+let hasPlayedOnce = false
 
 const hasPrev = computed(() => {
   if (!props.currentEpisode) return false
@@ -184,6 +189,7 @@ function destroyDirect(slot: 0 | 1) {
 
 function clearSlot(slot: 0 | 1) {
   slotLoadGen[slot]++
+  disarmBufferingWatchdog()
   destroyDirect(slot)
   slotSrc.value[slot] = ''
   slotToken.value[slot] = ''
@@ -221,6 +227,9 @@ async function loadIntoSlot(slot: 0 | 1, stream: StreamOption, startSec: number,
   const preferProxy = prefsStore.playbackMode === 'proxy' && ffmpegOk
   if (!preferProxy && DirectCencSession.canAttempt(stream)) {
     const session = new DirectCencSession(el, stream)
+    session.onFatalError = () => {
+      void recoverFromBuffering()
+    }
     slotDirect[slot] = session
     try {
       if (slot === activeSlot.value) {
@@ -276,6 +285,8 @@ watch(
   () => props.activeStream,
   (stream) => {
     streamError.value = ''
+    hasPlayedOnce = false
+    disarmBufferingWatchdog()
     if (!stream) {
       clearSlot(0)
       clearSlot(1)
@@ -403,6 +414,7 @@ function onLoadedMetadata(slot: 0 | 1) {
 function onCanPlay(slot: 0 | 1) {
   if (slot === activeSlot.value) {
     isBuffering.value = false
+    disarmBufferingWatchdog()
     const el = videoRefs.value[slot]
     if (el && Number.isFinite(el.duration) && el.duration > 0) {
       duration.value = Math.max(duration.value, streamOffsetSec.value + el.duration)
@@ -415,14 +427,18 @@ function onCanPlay(slot: 0 | 1) {
 function onWaiting(slot: 0 | 1) {
   if (slot === activeSlot.value) {
     isBuffering.value = true
+    // 仅在已经播起来之后触发看门狗，避免首屏解析慢网被误降级
+    if (hasPlayedOnce) armBufferingWatchdog()
   }
 }
 
 function onPlaying(slot: 0 | 1) {
   if (slot !== activeSlot.value) return
+  hasPlayedOnce = true
   isPlaying.value = true
   isBuffering.value = false
   streamError.value = ''
+  disarmBufferingWatchdog()
   showHud(true)
 }
 
@@ -485,6 +501,7 @@ function onError(slot: 0 | 1) {
       .fallbackToBlob(resumeAt)
       .then(() => {
         if (slotLoadGen[slot] !== gen) return
+        slotDirectActive.value[slot] = false
         const el = videoRefs.value[slot]
         if (el) {
           applyAudioPrefs(el)
@@ -507,6 +524,89 @@ function onError(slot: 0 | 1) {
   isBuffering.value = false
   if (!props.playError && slotSrc.value[slot]) {
     streamError.value = '视频流加载失败，请点击重新解析'
+  }
+}
+
+function armBufferingWatchdog() {
+  disarmBufferingWatchdog()
+  bufferingWatchdog = setTimeout(() => {
+    bufferingWatchdog = null
+    void recoverFromBuffering()
+  }, BUFFER_WATCHDOG_MS)
+}
+
+function disarmBufferingWatchdog() {
+  if (bufferingWatchdog) {
+    clearTimeout(bufferingWatchdog)
+    bufferingWatchdog = null
+  }
+}
+
+/** 服务端代理兜底：交给后端解密流（/api/stream/{token}）。 */
+function loadProxyFallback(slot: 0 | 1, stream: StreamOption, startSec: number) {
+  const el = videoRefs.value[slot]
+  if (!el) return
+  destroyDirect(slot)
+  const playUrl = startSec > 2 ? buildSeekURL(stream.play_url, startSec) : stream.play_url
+  slotSrc.value[slot] = playUrl
+  if (slot === activeSlot.value) {
+    streamOffsetSec.value = startSec > 2 ? startSec : 0
+    currentTime.value = startSec > 2 ? startSec : 0
+    bufferedEnd.value = currentTime.value
+    emit('mode-change', 'proxy')
+  }
+  el.preload = 'auto'
+  el.src = playUrl
+  el.load()
+  applyAudioPrefs(el)
+  el.play().catch(() => {
+    if (slot === activeSlot.value) {
+      isBuffering.value = false
+      isPlaying.value = false
+      showHud(false)
+    }
+  })
+}
+
+/**
+ * 缓冲恢复：直连 MSE 连续失败 / 长时间饥饿时，按「本地全量 Blob 解密 → 服务端代理流」顺序降级，
+ * 两级都失败才报错，避免一直卡在“正在流式解密缓冲…”。
+ */
+async function recoverFromBuffering() {
+  if (recovering) return
+  const stream = props.activeStream
+  const slot = activeSlot.value
+  const el = videoRefs.value[slot]
+  if (!stream || !el || props.playError) return
+  recovering = true
+  const gen = slotLoadGen[slot]
+  const resumeAt = currentTime.value > 2 ? currentTime.value : 0
+  const session = slotDirect[slot]
+
+  try {
+    // 第一级：MSE 直连 → 本地全量下载并原地解密成干净 MP4 Blob（不依赖服务端 ffmpeg）
+    if (session && !session.isBlobMode) {
+      try {
+        await session.fallbackToBlob(resumeAt)
+        if (slotLoadGen[slot] !== gen) return
+        slotDirectActive.value[slot] = false
+        applyAudioPrefs(el)
+        el.play().catch(() => {})
+        return
+      } catch {
+        // 全量 Blob 不可用（文件过大 / 解密失败），继续第二级
+      }
+    }
+    // 第二级：服务端代理解密流
+    if (slotLoadGen[slot] === gen) {
+      loadProxyFallback(slot, stream, resumeAt)
+    }
+  } catch {
+    if (!props.playError && slotSrc.value[slot]) {
+      streamError.value = '视频流加载失败，请点击重新解析'
+    }
+  } finally {
+    recovering = false
   }
 }
 
@@ -1039,6 +1139,7 @@ onBeforeUnmount(() => {
   if (clickTimer) clearTimeout(clickTimer)
   if (holdRightTimer) clearTimeout(holdRightTimer)
   if (wheelResetTimer) clearTimeout(wheelResetTimer)
+  disarmBufferingWatchdog()
   document.removeEventListener('fullscreenchange', onFullscreenChange)
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('keyup', onKeyup)

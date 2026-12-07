@@ -17,6 +17,13 @@ import {
 } from './cencMp4'
 
 const MAX_FULL_BLOB_BYTES = 96 * 1024 * 1024 // 96 MiB safety cap for full-download Blob fallback
+const MAX_SEGMENT_RETRIES = 4 // 连续段拉取/解密/追加失败的最大次数，超过则触发上层降级
+const RETRY_BACKOFF_MS = 600 // 段失败退避基数（线性递增）
+const SB_UPDATE_TIMEOUT_MS = 6000 // SourceBuffer updateend 等待超时，错过事件也不永久挂起
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
 
 interface MediaSourceCtorLike {
   new (): MediaSource
@@ -66,6 +73,10 @@ export class DirectCencSession {
   private pumping = false
   private pumpQueued = false
   private seekToken = 0
+  private failCount = 0
+
+  /** Fatal, unrecoverable playback error in MSE direct mode; wired to Vue layer to degrade gracefully. */
+  onFatalError: ((err: Error) => void) | null = null
 
   private onTimeUpdateBound: () => void
   private onSeekingBound: () => void
@@ -150,7 +161,8 @@ export class DirectCencSession {
 
     for (const url of candidates) {
       try {
-        const prefix = await this.fetchRange(url, 0, 524287)
+        const prefixRes = await this.fetchRange(url, 0, 524287)
+        const prefix = prefixRes.data
         const loc = locateMoovBox(prefix)
         if (!loc) {
           throw new DirectPlaybackUnsupportedError('moov atom not at file start')
@@ -160,7 +172,8 @@ export class DirectCencSession {
           moovOffsetInBuf = loc.start
           moovSize = loc.size
         } else {
-          const rest = await this.fetchRange(url, prefix.byteLength, loc.start + loc.size - 1)
+          const restRes = await this.fetchRange(url, prefix.byteLength, loc.start + loc.size - 1)
+          const rest = restRes.data
           const combined = new Uint8Array(prefix.byteLength + rest.byteLength)
           combined.set(prefix, 0)
           combined.set(rest, prefix.byteLength)
@@ -410,6 +423,7 @@ export class DirectCencSession {
     this.parsed = null
     this.loadedSegments.clear()
     this.nextSegIndex = 0
+    this.failCount = 0
   }
 
   destroy() {
@@ -466,6 +480,7 @@ export class DirectCencSession {
     this.seekToken++
     this.abortCtrl.abort()
     this.abortCtrl = new AbortController()
+    this.failCount = 0
     this.nextSegIndex = targetSeg
     this.schedulePump()
   }
@@ -519,15 +534,27 @@ export class DirectCencSession {
 
         try {
           await this.fetchDecryptAndAppend(segIdx, token)
+          this.failCount = 0
         } catch (e: any) {
           if (this.destroyed || token !== this.seekToken || e?.name === 'AbortError') {
             continue
           }
-          // Try backup URL once on transient CDN error
-          if (this.stream.backup_url && this.activeUrl !== this.stream.backup_url) {
-            this.activeUrl = this.stream.backup_url
+          this.failCount++
+          // 主备 CDN 交替，缓解单节点限速 / 瞬断
+          const backup = this.stream.backup_url
+          if (backup && backup !== this.activeUrl) {
+            this.activeUrl = backup
+          } else if (backup) {
+            this.activeUrl = this.stream.direct_url || backup
+          }
+          if (this.failCount < MAX_SEGMENT_RETRIES) {
+            await sleep(RETRY_BACKOFF_MS * this.failCount)
+            if (this.destroyed || token !== this.seekToken) continue
             continue
           }
+          // 连续失败：通知上层降级（本地全量 Blob 解密 → 服务端代理流），避免永久缓冲转圈
+          const fatal = e instanceof Error ? e : new Error(String(e))
+          this.onFatalError?.(fatal)
           break
         }
 
@@ -551,7 +578,9 @@ export class DirectCencSession {
       return
     }
 
-    const rawRange = await this.fetchRange(this.activeUrl, seg.minByte, seg.maxByte)
+    const range = await this.fetchRange(this.activeUrl, seg.minByte, seg.maxByte)
+    const rawRange = range.data
+    const baseStart = range.start
     if (this.destroyed || token !== this.seekToken) return
 
     const vTrack = this.parsed.videoTrack!
@@ -559,7 +588,7 @@ export class DirectCencSession {
     const vPayloads: Uint8Array[] = new Array(vSamples.length)
     for (let i = 0; i < vSamples.length; i++) {
       const s = vSamples[i]
-      const slice = rawRange.subarray(s.offset - seg.minByte, s.offset - seg.minByte + s.size)
+      const slice = this.sliceSample(rawRange, baseStart, s.offset, s.size)
       vPayloads[i] =
         vTrack.encrypted && this.decryptor && s.iv
           ? await this.decryptor.decrypt(slice, s.iv, s.subsamples)
@@ -576,7 +605,7 @@ export class DirectCencSession {
       const aPayloads: Uint8Array[] = new Array(aSamples.length)
       for (let i = 0; i < aSamples.length; i++) {
         const s = aSamples[i]
-        const slice = rawRange.subarray(s.offset - seg.minByte, s.offset - seg.minByte + s.size)
+        const slice = this.sliceSample(rawRange, baseStart, s.offset, s.size)
         aPayloads[i] =
           aTrack.encrypted && this.decryptor && s.iv
             ? await this.decryptor.decrypt(slice, s.iv, s.subsamples)
@@ -591,15 +620,39 @@ export class DirectCencSession {
     this.nextSegIndex = segIdx + 1
   }
 
-  private async fetchRange(url: string, start: number, end: number): Promise<Uint8Array> {
+  /** 按实际 Range 起始偏移截取样本；越界直接抛错，避免静默截断出垃圾数据。 */
+  private sliceSample(raw: Uint8Array, baseStart: number, offset: number, size: number): Uint8Array {
+    const rel = offset - baseStart
+    if (rel < 0 || size <= 0 || rel + size > raw.byteLength) {
+      throw new Error(`sample out of range: rel=${rel} size=${size} buf=${raw.byteLength}`)
+    }
+    return raw.subarray(rel, rel + size)
+  }
+
+  private async fetchRange(
+    url: string,
+    start: number,
+    end: number,
+  ): Promise<{ data: Uint8Array; start: number }> {
     const resp = await fetch(url, {
       headers: { Range: `bytes=${start}-${end}` },
       signal: this.abortCtrl.signal,
     })
-    if (!resp.ok) {
-      throw new Error(`CDN Range HTTP ${resp.status}`)
+    if (resp.status === 416) throw new Error('CDN Range unsatisfiable (416)')
+    if (!resp.ok) throw new Error(`CDN Range HTTP ${resp.status}`)
+
+    // 校验 Range 是否被真正支持：206 按 Content-Range 对齐；200（网关忽略 Range）只有在
+    // 带 Content-Range 或本就从 0 开始时才能对齐，否则样本偏移会整体错位。
+    let actualStart = start
+    const cr = resp.headers.get('Content-Range') || ''
+    const m = /bytes\s+(\d+)-/.exec(cr)
+    if (m) {
+      actualStart = Number(m[1])
+    } else if (resp.status !== 206 && start !== 0) {
+      throw new Error('CDN ignored Range request (200 without Content-Range)')
     }
-    return new Uint8Array(await resp.arrayBuffer())
+    const data = new Uint8Array(await resp.arrayBuffer())
+    return { data, start: actualStart }
   }
 
   private async appendToBuffer(sb: SourceBuffer, data: Uint8Array): Promise<void> {
@@ -642,11 +695,18 @@ export class DirectCencSession {
 
 function waitUpdateEnd(sb: SourceBuffer): Promise<void> {
   return new Promise((resolve) => {
-    const done = () => {
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
       sb.removeEventListener('updateend', done)
       sb.removeEventListener('error', done)
       resolve()
     }
+    const done = finish
+    // 错过 updateend / error 事件时，超时兜底释放，避免 pump 永久挂起
+    const timer = setTimeout(finish, SB_UPDATE_TIMEOUT_MS)
     sb.addEventListener('updateend', done)
     sb.addEventListener('error', done)
   })

@@ -140,6 +140,9 @@ func NewService(cfg Config) (*Service, error) {
 		if p, err := exec.LookPath("ffmpeg"); err == nil {
 			logger.Printf("ffmpeg found in $env:PATH : %s", p)
 			ffmpegPath = p
+		} else if p := findFFmpegInExpandedPATH(); p != "" {
+			logger.Printf("ffmpeg found in expanded PATH : %s", p)
+			ffmpegPath = p
 		} else {
 			logger.Printf("ffmpeg not found in $env:PATH !")
 			// $env:HGPP_FFMPEG_PATH = "随便写,如 789"

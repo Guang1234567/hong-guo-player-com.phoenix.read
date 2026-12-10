@@ -41,6 +41,7 @@ dev_mode:
       - node_modules
       - frontend
       - bin
+      - ".*"
     file:
       - .DS_Store
       - .gitignore

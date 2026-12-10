@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
-import { Search, Bookmark, SlidersHorizontal, Play } from 'lucide-vue-next'
+import { Search, Bookmark, SlidersHorizontal, Play, ArrowLeft } from 'lucide-vue-next'
 import { api, type Suggestion } from '@/api/client'
 import { libraryStore } from '@/stores/history'
 
@@ -9,6 +9,18 @@ const emit = defineEmits<{ (e: 'open-settings'): void }>()
 
 const router = useRouter()
 const route = useRoute()
+
+// 桌面应用无系统返回键：非首页显示返回按钮；有历史条目则后退，否则回发现页。
+const canGoBack = computed(() => route.path !== '/')
+
+function goBack() {
+  const state = router.options.history.state as { back?: string | null }
+  if (state.back) {
+    router.back()
+  } else {
+    router.push('/')
+  }
+}
 
 const query = ref('')
 const suggestions = ref<Suggestion[]>([])
@@ -90,6 +102,16 @@ function submitSearch(term?: string) {
 <template>
   <header class="navbar">
     <div class="container nav-inner">
+      <button
+        v-if="canGoBack"
+        type="button"
+        class="back-btn"
+        title="返回"
+        aria-label="返回"
+        @click="goBack"
+      >
+        <ArrowLeft :size="18" />
+      </button>
       <RouterLink to="/" class="brand">
         <span class="brand-mark">
           <Play :size="14" fill="currentColor" />
@@ -195,6 +217,23 @@ function submitSearch(term?: string) {
   display: flex;
   align-items: center;
   gap: 20px;
+}
+
+.back-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  flex-shrink: 0;
+  transition: color 0.15s, background-color 0.15s;
+}
+
+.back-btn:hover {
+  color: var(--text);
+  background: var(--bg-surface);
 }
 
 .brand {

@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -182,7 +181,7 @@ func (s *Service) transcodeHEICToJPEG(ctx context.Context, data []byte, imgDir, 
 	}
 	defer os.Remove(inPath)
 
-	cmd := exec.CommandContext(ctx, s.ffmpegPath,
+	cmd := newFFmpegCommand(ctx, s.ffmpegPath,
 		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
 		"-threads", "1",
 		"-i", inPath,

@@ -4,7 +4,8 @@ import type { Episode, StreamOption, Danmaku } from '@/api/client'
 import { formatDuration } from '@/api/client'
 import { prefsStore } from '@/stores/prefs'
 import { runtimeStore } from '@/stores/runtime'
-import { DirectCencSession } from '@/media/directPlayer'
+import { createPlayer } from '@/media/playerFactory'
+import type { BasePlayerSession, PlayerMode, PlaybackSnapshot } from '@/media/playerSession'
 import DanmakuLayer from '@/components/DanmakuLayer.vue'
 import {
   Play,
@@ -66,8 +67,8 @@ const videoRefs = ref<(HTMLVideoElement | null)[]>([null, null])
 const activeSlot = ref<0 | 1>(0)
 const slotSrc = ref<[string, string]>(['', ''])
 const slotToken = ref<[string, string]>(['', ''])
-const slotDirectActive = ref<[boolean, boolean]>([false, false])
-const slotDirect: [DirectCencSession | null, DirectCencSession | null] = [null, null]
+const slotPlayer: [BasePlayerSession | null, BasePlayerSession | null] = [null, null]
+const slotMode: [PlayerMode | null, PlayerMode | null] = [null, null]
 const slotLoadGen: [number, number] = [0, 0]
 const preloadReady = ref(false)
 const preloadRequestedFor = ref('')
@@ -179,18 +180,30 @@ function applyAudioPrefs(el: HTMLVideoElement | null) {
   el.playbackRate = holdSpeedActive.value ? 2 : props.playbackRate
 }
 
-function destroyDirect(slot: 0 | 1) {
-  if (slotDirect[slot]) {
-    slotDirect[slot]!.destroy()
-    slotDirect[slot] = null
+/** 结束长按快进后，把倍速恢复到普通档位；有播放器实例时走统一接口。 */
+function restorePlaybackRate() {
+  const p = slotPlayer[activeSlot.value]
+  if (p) {
+    p.setRate(props.playbackRate)
+    return
   }
-  slotDirectActive.value[slot] = false
+  const el = activeVideo()
+  if (el) el.playbackRate = props.playbackRate
+}
+
+/** 释放某个槽位上的播放器实例（互斥：同一槽位只持有一个 BasePlayerSession）。 */
+function destroyPlayer(slot: 0 | 1) {
+  if (slotPlayer[slot]) {
+    slotPlayer[slot]!.dispose()
+    slotPlayer[slot] = null
+  }
+  slotMode[slot] = null
 }
 
 function clearSlot(slot: 0 | 1) {
   slotLoadGen[slot]++
   disarmBufferingWatchdog()
-  destroyDirect(slot)
+  destroyPlayer(slot)
   slotSrc.value[slot] = ''
   slotToken.value[slot] = ''
   const v = videoRefs.value[slot]
@@ -206,63 +219,144 @@ function clearSlot(slot: 0 | 1) {
   }
 }
 
-async function loadIntoSlot(slot: 0 | 1, stream: StreamOption, startSec: number, autoplay: boolean) {
+/** 把播放器实例的状态事件接到 UI 响应式状态；组件不直接感知具体引擎类型。 */
+function wirePlayerEvents(slot: 0 | 1, player: BasePlayerSession, gen: number) {
+  player.on('status', (status, err) => {
+    if (slotLoadGen[slot] !== gen) return
+    if (slot !== activeSlot.value) {
+      if (status === 'ready' && slotToken.value[slot]) preloadReady.value = true
+      return
+    }
+    switch (status) {
+      case 'buffering':
+        isBuffering.value = true
+        if (hasPlayedOnce) armBufferingWatchdog()
+        break
+      case 'ready':
+        isBuffering.value = false
+        disarmBufferingWatchdog()
+        break
+      case 'playing':
+        hasPlayedOnce = true
+        isPlaying.value = true
+        isBuffering.value = false
+        streamError.value = ''
+        disarmBufferingWatchdog()
+        showHud(true)
+        break
+      case 'paused':
+        isPlaying.value = false
+        showHud(false)
+        break
+      case 'ended':
+        isPlaying.value = false
+        if (props.autoNext && hasNext.value) {
+          emit('next', preloadReady.value)
+        } else {
+          showHud(false)
+        }
+        break
+      case 'error':
+        isBuffering.value = false
+        if (!props.playError && slotSrc.value[slot]) {
+          streamError.value = err?.message || '视频流加载失败，请点击重新解析'
+        }
+        break
+    }
+  })
+
+  player.on('timeupdate', (cur, buf, dur) => {
+    if (slotLoadGen[slot] !== gen || slot !== activeSlot.value) return
+    const actual = streamOffsetSec.value + cur
+    if (!isScrubbing.value) currentTime.value = actual
+    if (dur > 0) duration.value = Math.max(duration.value, streamOffsetSec.value + dur)
+    if (buf > 0) bufferedEnd.value = streamOffsetSec.value + buf
+    emit('time-update', actual, duration.value)
+    if (
+      props.autoNext &&
+      hasNext.value &&
+      props.currentEpisode &&
+      preloadRequestedFor.value !== props.currentEpisode.id &&
+      (cur >= 2.5 || (duration.value > 0 && duration.value - actual <= 30))
+    ) {
+      preloadRequestedFor.value = props.currentEpisode.id
+      emit('request-preload-next')
+    }
+  })
+
+  player.on('duration', (d) => {
+    if (slotLoadGen[slot] !== gen) return
+    // 只采纳 active 槽的时长；standby 预载槽残留上一集缓冲，其 duration 事件不能把当前集时长顶高。
+    if (slot !== activeSlot.value) return
+    if (d > 0) duration.value = Math.max(duration.value, streamOffsetSec.value + d)
+  })
+
+  player.on('fatal', () => {
+    if (slotLoadGen[slot] === gen) void recoverFromBuffering()
+  })
+}
+
+async function loadIntoSlot(
+  slot: 0 | 1,
+  stream: StreamOption,
+  snapshot: PlaybackSnapshot,
+  forceMode?: PlayerMode | null,
+) {
   const el = videoRefs.value[slot]
   if (!el) return
+  const startSec = snapshot.position
+  const autoplay = !snapshot.paused
   const gen = ++slotLoadGen[slot]
-  destroyDirect(slot)
+  destroyPlayer(slot)
   slotToken.value[slot] = stream.token
 
-  if (autoplay) {
+  // 激活槽位一律套用音量/静音偏好；仅后台预加载的备用槽位先静音。
+  if (slot === activeSlot.value) {
     applyAudioPrefs(el)
   } else {
     el.muted = true
   }
 
-  // Path selection:
-  //  - proxy (default): server-side ffmpeg decrypt -> plaintext stream via /api/stream/{token}
-  //  - direct: browser-local CENC decrypt + MSE (0 server bandwidth & 0 ffmpeg)
-  // ffmpeg 不可用时拦截残留的 proxy 偏好，不走后端代理流。
-  const ffmpegOk = runtimeStore.value.ffmpegAvailable !== false
-  const preferProxy = prefsStore.playbackMode === 'proxy' && ffmpegOk
-  if (!preferProxy && DirectCencSession.canAttempt(stream)) {
-    const session = new DirectCencSession(el, stream)
-    session.onFatalError = () => {
-      void recoverFromBuffering()
-    }
-    slotDirect[slot] = session
+  // 工厂按偏好 / ffmpeg 可用性 / 流条件选择 direct 或 proxy 引擎；二者互斥。
+  const player = createPlayer(el, stream, forceMode)
+  if (player) {
+    slotPlayer[slot] = player
+    slotMode[slot] = player.mode
+    wirePlayerEvents(slot, player, gen)
     try {
       if (slot === activeSlot.value) {
         streamOffsetSec.value = 0
         currentTime.value = startSec
         duration.value = props.durationHint || props.currentEpisode?.duration_seconds || 0
       }
-      await session.start(startSec)
+      await player.start(startSec)
       if (slotLoadGen[slot] !== gen) {
-        session.destroy()
+        player.dispose()
         return
       }
-      slotDirectActive.value[slot] = true
-      slotSrc.value[slot] = 'direct://' + stream.token
+      slotSrc.value[slot] = `${player.mode}://${stream.token}`
       if (slot === activeSlot.value) {
-        emit('mode-change', 'direct')
+        emit('mode-change', player.mode)
+        applyAudioPrefs(el)
         if (autoplay) {
-          applyAudioPrefs(el)
-          el.play().catch(() => {})
+          player.play()
+        } else {
+          // 切换前处于暂停：新会话保持暂停，不自动起播。
+          isPlaying.value = false
         }
       }
       return
     } catch {
       if (slotLoadGen[slot] !== gen) {
-        session.destroy()
+        player.dispose()
         return
       }
-      destroyDirect(slot)
-      // Silently fall back to server streaming proxy if MSE HEVC or CDN CORS isn't supported
+      destroyPlayer(slot)
+      // 引擎初始化失败（编码不支持 / CORS 等），落到原生标签直喂兜底
     }
   }
 
-  // Fallback path: Server streaming proxy (/api/stream/{token})
+  // Fallback path: Server streaming proxy (/api/stream/{token})，原生 <video>.src 直喂
   const playUrl = startSec > 2 ? buildSeekURL(stream.play_url, startSec) : stream.play_url
   slotSrc.value[slot] = playUrl
   if (slot === activeSlot.value) {
@@ -274,9 +368,13 @@ async function loadIntoSlot(slot: 0 | 1, stream: StreamOption, startSec: number,
   el.preload = 'auto'
   el.src = playUrl
   el.load()
-  if (autoplay && slot === activeSlot.value) {
+  if (slot === activeSlot.value) {
     applyAudioPrefs(el)
-    el.play().catch(() => {})
+    if (autoplay) {
+      el.play().catch(() => {})
+    } else {
+      isPlaying.value = false
+    }
   }
 }
 
@@ -312,7 +410,7 @@ watch(
       preloadReady.value = false
       isBuffering.value = false
       streamOffsetSec.value = 0
-      emit('mode-change', slotDirectActive.value[other] ? 'direct' : 'proxy')
+      emit('mode-change', slotMode[other] || 'proxy')
       applyAudioPrefs(otherEl)
       if (props.resumeSeconds > 2 && props.resumeSeconds < (otherEl.duration || props.durationHint || Infinity) - 3) {
         otherEl.currentTime = props.resumeSeconds
@@ -341,7 +439,7 @@ watch(
     preloadReady.value = false
     clearSlot(other)
 
-    void loadIntoSlot(activeSlot.value, stream, resumeAt, true)
+    void loadIntoSlot(activeSlot.value, stream, { paused: false, position: resumeAt })
   },
   { immediate: true },
 )
@@ -357,13 +455,18 @@ watch(
       return
     }
     if (slotToken.value[standby] === next.token) return
-    void loadIntoSlot(standby, next, 0, false)
+    void loadIntoSlot(standby, next, { paused: true, position: 0 })
   },
 )
 
 watch(
   () => props.playbackRate,
   (rate) => {
+    const player = slotPlayer[activeSlot.value]
+    if (player) {
+      if (!holdSpeedActive.value) player.setRate(rate)
+      return
+    }
     const el = activeVideo()
     if (el && !holdSpeedActive.value) {
       el.playbackRate = rate
@@ -374,6 +477,11 @@ watch(
 watch(
   () => [prefsStore.volume, prefsStore.muted],
   () => {
+    const player = slotPlayer[activeSlot.value]
+    if (player) {
+      player.applyVolume(prefsStore.volume, prefsStore.muted)
+      return
+    }
     const el = activeVideo()
     if (el) {
       el.volume = prefsStore.volume
@@ -393,6 +501,7 @@ watch(
 function onLoadedMetadata(slot: 0 | 1) {
   const el = videoRefs.value[slot]
   if (!el || slot !== activeSlot.value) return
+  if (slotPlayer[slot]) return // 播放器实例自行驱动起播与时长
   applyAudioPrefs(el)
   const elDur = Number.isFinite(el.duration) && el.duration > 0 ? streamOffsetSec.value + el.duration : 0
   duration.value = Math.max(props.durationHint || 0, props.currentEpisode?.duration_seconds || 0, elDur)
@@ -413,6 +522,7 @@ function onLoadedMetadata(slot: 0 | 1) {
 
 function onCanPlay(slot: 0 | 1) {
   if (slot === activeSlot.value) {
+    if (slotPlayer[slot]) return // 状态由播放器 ready 事件驱动
     isBuffering.value = false
     disarmBufferingWatchdog()
     const el = videoRefs.value[slot]
@@ -425,15 +535,14 @@ function onCanPlay(slot: 0 | 1) {
 }
 
 function onWaiting(slot: 0 | 1) {
-  if (slot === activeSlot.value) {
-    isBuffering.value = true
-    // 仅在已经播起来之后触发看门狗，避免首屏解析慢网被误降级
-    if (hasPlayedOnce) armBufferingWatchdog()
-  }
+  if (slot !== activeSlot.value || slotPlayer[slot]) return
+  isBuffering.value = true
+  // 仅在已经播起来之后触发看门狗，避免首屏解析慢网被误降级
+  if (hasPlayedOnce) armBufferingWatchdog()
 }
 
 function onPlaying(slot: 0 | 1) {
-  if (slot !== activeSlot.value) return
+  if (slot !== activeSlot.value || slotPlayer[slot]) return
   hasPlayedOnce = true
   isPlaying.value = true
   isBuffering.value = false
@@ -443,13 +552,13 @@ function onPlaying(slot: 0 | 1) {
 }
 
 function onPause(slot: 0 | 1) {
-  if (slot !== activeSlot.value) return
+  if (slot !== activeSlot.value || slotPlayer[slot]) return
   isPlaying.value = false
   showHud(false)
 }
 
 function onTimeUpdate(slot: 0 | 1) {
-  if (slot !== activeSlot.value) return
+  if (slot !== activeSlot.value || slotPlayer[slot]) return
   const el = videoRefs.value[slot]
   if (!el) return
   const actual = streamOffsetSec.value + el.currentTime
@@ -477,7 +586,7 @@ function onTimeUpdate(slot: 0 | 1) {
 }
 
 function onEnded(slot: 0 | 1) {
-  if (slot !== activeSlot.value) return
+  if (slot !== activeSlot.value || slotPlayer[slot]) return
   isPlaying.value = false
   if (props.autoNext && hasNext.value) {
     emit('next', preloadReady.value)
@@ -491,17 +600,16 @@ function onError(slot: 0 | 1) {
     preloadReady.value = false
     return
   }
-  const session = slotDirect[slot]
-  if (session && !session.isBlobMode) {
+  const player = slotPlayer[slot]
+  if (player && !player.isBlobMode && player.fallbackToBlob) {
     const gen = slotLoadGen[slot]
     const resumeAt = currentTime.value > 2 ? currentTime.value : 0
     isBuffering.value = true
     streamError.value = ''
-    void session
+    void player
       .fallbackToBlob(resumeAt)
       .then(() => {
         if (slotLoadGen[slot] !== gen) return
-        slotDirectActive.value[slot] = false
         const el = videoRefs.value[slot]
         if (el) {
           applyAudioPrefs(el)
@@ -528,11 +636,9 @@ function onError(slot: 0 | 1) {
 }
 
 function armBufferingWatchdog() {
+  // 【测试期关闭】缓冲看门狗暂不 arm，避免 9s 后自动降级打断 proxy 回跳竞态复测；
+  // 恢复时把定时器逻辑放回即可（fatal 事件触发的 recoverFromBuffering 不受影响）。
   disarmBufferingWatchdog()
-  bufferingWatchdog = setTimeout(() => {
-    bufferingWatchdog = null
-    void recoverFromBuffering()
-  }, BUFFER_WATCHDOG_MS)
 }
 
 function disarmBufferingWatchdog() {
@@ -546,7 +652,7 @@ function disarmBufferingWatchdog() {
 function loadProxyFallback(slot: 0 | 1, stream: StreamOption, startSec: number) {
   const el = videoRefs.value[slot]
   if (!el) return
-  destroyDirect(slot)
+  destroyPlayer(slot)
   const playUrl = startSec > 2 ? buildSeekURL(stream.play_url, startSec) : stream.play_url
   slotSrc.value[slot] = playUrl
   if (slot === activeSlot.value) {
@@ -581,15 +687,14 @@ async function recoverFromBuffering() {
   recovering = true
   const gen = slotLoadGen[slot]
   const resumeAt = currentTime.value > 2 ? currentTime.value : 0
-  const session = slotDirect[slot]
+  const session = slotPlayer[slot]
 
   try {
     // 第一级：MSE 直连 → 本地全量下载并原地解密成干净 MP4 Blob（不依赖服务端 ffmpeg）
-    if (session && !session.isBlobMode) {
+    if (session && !session.isBlobMode && session.fallbackToBlob) {
       try {
         await session.fallbackToBlob(resumeAt)
         if (slotLoadGen[slot] !== gen) return
-        slotDirectActive.value[slot] = false
         applyAudioPrefs(el)
         el.play().catch(() => {})
         return
@@ -611,13 +716,16 @@ async function recoverFromBuffering() {
 }
 
 function togglePlay(withFeedback = false) {
+  const player = slotPlayer[activeSlot.value]
   const el = activeVideo()
   if (!el) return
   if (el.paused) {
-    el.play().catch(() => {})
+    if (player) player.play()
+    else el.play().catch(() => {})
     if (withFeedback) showToast('继续播放', 700)
   } else {
-    el.pause()
+    if (player) player.pause()
+    else el.pause()
     if (withFeedback) showToast('已暂停', 700)
   }
   showHud(true)
@@ -824,10 +932,11 @@ function seekTo(targetSec: number) {
   const maxT = duration.value > 0 ? Math.max(0, duration.value - 0.5) : Infinity
   const clamped = Math.min(maxT, Math.max(0, targetSec))
 
-  // In client-side Direct MSE mode, native el.currentTime triggers DirectCencSession's
-  // seeking handler to Range-fetch the exact target GOP directly from CDN!
-  if (slotDirectActive.value[activeSlot.value]) {
-    el.currentTime = clamped
+  // 播放器实例（direct / proxy）内部自行处理 seek：直连走 Range 取目标 GOP，
+  // 代理走分片定位；组件只调用统一的 seekTo，不感知具体引擎。
+  const player = slotPlayer[activeSlot.value]
+  if (player) {
+    player.seekTo(clamped)
     currentTime.value = clamped
     showHud(true)
     return
@@ -843,6 +952,8 @@ function seekTo(targetSec: number) {
 
   // Fallback to server-side fast input seek (?start=N) for server-proxied streams
   const wasPaused = el.paused
+  // 回退到原生标签直喂前，先销毁当前播放器实例，避免后台继续拉流
+  destroyPlayer(activeSlot.value)
   streamOffsetSec.value = clamped
   currentTime.value = clamped
   bufferedEnd.value = clamped
@@ -1007,8 +1118,12 @@ function onKeydown(e: KeyboardEvent) {
       if (!e.repeat) {
         holdRightTimer = setTimeout(() => {
           holdSpeedActive.value = true
-          const el = activeVideo()
-          if (el) el.playbackRate = 2
+          const p = slotPlayer[activeSlot.value]
+          if (p) p.setRate(2)
+          else {
+            const el = activeVideo()
+            if (el) el.playbackRate = 2
+          }
         }, 320)
       }
       break
@@ -1086,8 +1201,7 @@ function onKeyup(e: KeyboardEvent) {
     }
     if (holdSpeedActive.value) {
       holdSpeedActive.value = false
-      const el = activeVideo()
-      if (el) el.playbackRate = props.playbackRate
+      restorePlaybackRate()
     } else if (!e.shiftKey) {
       const tag = (e.target as HTMLElement | null)?.tagName
       if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
@@ -1103,7 +1217,57 @@ function getCurrentTime(): number {
   return currentTime.value || 0
 }
 
-defineExpose({ getCurrentTime })
+/** 当前激活槽位所用引擎（无实例时为 null，表示原生标签直喂兜底）。 */
+function currentMode(): PlayerMode | null {
+  return slotMode[activeSlot.value]
+}
+
+/**
+ * 动态切换播放引擎（direct ↔ proxy）。两类引擎互斥：切换前先 dispose 旧实例释放资源，
+ * 再按指定引擎重建，并从当前播放位置续播。
+ */
+function switchEngine(mode: PlayerMode): void {
+  const stream = props.activeStream
+  if (!stream) return
+  const slot = activeSlot.value
+  const current = slotPlayer[slot]
+  if (current && current.mode === mode) return
+
+  // ffmpeg 明确不可用时禁止强制走后端代理，回退前端直连；null（未知）不锁死。
+  const ffmpegOk = runtimeStore.value.ffmpegAvailable !== false
+  let target: PlayerMode = mode
+  if (target === 'proxy' && !ffmpegOk) {
+    target = 'direct'
+    prefsStore.playbackMode = 'direct'
+  }
+
+  // 清掉上一轮的错误态 / 播放标记 / 看门狗，避免残留遮罩或饥饿降级
+  streamError.value = ''
+  hasPlayedOnce = false
+  disarmBufferingWatchdog()
+  isBuffering.value = true
+  // 长按 2x 是临时态，切引擎时归位到正常倍速；画中画随旧会话退出，避免绑定悬在重建流上。
+  resetHoldSpeed()
+  if (document.pictureInPictureElement) {
+    void document.exitPictureInPicture().catch(() => {})
+  }
+
+  // 拆除旧实例前先采集感知快照：暂停/播放意图 + 播放位置。
+  // 倍速、音量/静音由 loadIntoSlot 内的 applyAudioPrefs 按偏好恢复；缓冲/解密会话不恢复。
+  const oldEl = videoRefs.value[slot]
+  const snapshot: PlaybackSnapshot = {
+    paused: oldEl ? oldEl.paused : false,
+    position:
+      oldEl && Number.isFinite(oldEl.currentTime) && oldEl.currentTime > 0
+        ? oldEl.currentTime
+        : Math.max(0, currentTime.value),
+  }
+  // 先释放旧实例（中止在途请求、关闭 MSE、解绑事件），再重建
+  destroyPlayer(slot)
+  void loadIntoSlot(slot, stream, snapshot, target)
+}
+
+defineExpose({ getCurrentTime, currentMode, switchEngine })
 
 function resetHoldSpeed() {
   if (holdRightTimer) {
@@ -1112,8 +1276,7 @@ function resetHoldSpeed() {
   }
   if (holdSpeedActive.value) {
     holdSpeedActive.value = false
-    const el = activeVideo()
-    if (el) el.playbackRate = props.playbackRate
+    restorePlaybackRate()
   }
 }
 
@@ -1128,7 +1291,7 @@ onMounted(() => {
     if (el && !slotSrc.value[cur]) {
       const resumeAt = props.resumeSeconds > 2 ? props.resumeSeconds : 0
       isBuffering.value = true
-      void loadIntoSlot(cur, props.activeStream, resumeAt, true)
+      void loadIntoSlot(cur, props.activeStream, { paused: false, position: resumeAt })
     }
   }
 })

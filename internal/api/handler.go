@@ -141,6 +141,11 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	// Playback & Media Stream
 	mux.HandleFunc("GET /api/episodes/{id}/play", s.handleResolvePlayback)
 	mux.HandleFunc("GET /api/stream/{token}", s.handleStream)
+	// MSE 专用代理流：前端 MediaSource 逐段 appendBuffer，与整集下载链路隔离。
+	mux.HandleFunc("GET /api/mse/{token}", s.handleMSEStream)
+	mux.HandleFunc("GET /api/mse/{token}/manifest", s.handleMSEManifest)
+	mux.HandleFunc("GET /api/mse/{token}/init", s.handleMSEInit)
+	mux.HandleFunc("GET /api/mse/{token}/frag/{index}", s.handleMSEFrag)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -732,6 +737,22 @@ func (s *Server) handleResolvePlayback(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	s.media.ServeStream(w, r, r.PathValue("token"))
+}
+
+func (s *Server) handleMSEStream(w http.ResponseWriter, r *http.Request) {
+	s.media.ServeMSEStream(w, r, r.PathValue("token"))
+}
+
+func (s *Server) handleMSEManifest(w http.ResponseWriter, r *http.Request) {
+	s.media.ServeMSEManifest(w, r, r.PathValue("token"))
+}
+
+func (s *Server) handleMSEInit(w http.ResponseWriter, r *http.Request) {
+	s.media.ServeMSEInit(w, r, r.PathValue("token"))
+}
+
+func (s *Server) handleMSEFrag(w http.ResponseWriter, r *http.Request) {
+	s.media.ServeMSEFrag(w, r, r.PathValue("token"))
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {

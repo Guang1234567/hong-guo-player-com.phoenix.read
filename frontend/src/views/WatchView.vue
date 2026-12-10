@@ -74,7 +74,7 @@ const playbackRate = computed({
   },
 })
 const resumeSeconds = ref(0)
-const playMode = ref<'direct' | 'proxy'>('direct')
+const playMode = ref<'direct' | 'proxy'>(prefsStore.playbackMode)
 
 const playerRef = ref<InstanceType<typeof SeamlessPlayer> | null>(null)
 
@@ -333,7 +333,12 @@ function switchQuality(token: string) {
 function switchPlaybackMode(mode: PlaybackMode) {
   if (prefsStore.playbackMode === mode) return
   prefsStore.playbackMode = mode
-  // Reload the current episode through the newly chosen path, keeping resume position
+  // 优先在当前流上热切换引擎：旧实例先 dispose 释放资源，再按新引擎重建并保留播放位置。
+  if (playerRef.value && activeStream.value) {
+    playerRef.value.switchEngine(mode)
+    return
+  }
+  // 播放器 / 流尚未就绪：回退到整集重载链路。
   if (currentEpisode.value) {
     resumeSeconds.value = playerRef.value?.getCurrentTime() || 0
     selectEpisode(currentEpisode.value, true)

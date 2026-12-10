@@ -16,6 +16,15 @@
 
 ---
 
+## 运行时截图
+
+<table>
+  <tr>
+    <td width="50%"><img src="./docs/images/程序运行时截图_001.png" alt="程序运行时截图_001" width="100%"></td>
+    <td width="50%"><img src="./docs/images/程序运行时截图_002.png" alt="程序运行时截图_002" width="100%"></td>
+  </tr>
+</table>
+
 ## 目录结构
 
 ```
@@ -108,6 +117,10 @@ wails3 task package INSTALL_SCOPE=user
 - 覆盖方式：环境变量 `HGPP_WEB_ADDR`（设为 `0.0.0.0:8080` 允许局域网访问；设为 `-` 关闭）
 
 ## 环境变量
+
+HGPP = HongGuo Player Phoenix
+Hong-Guo          Player        Phoenix
+(红果)            (播放器)      (本项目代号)
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |

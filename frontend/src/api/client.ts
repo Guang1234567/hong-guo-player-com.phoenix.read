@@ -252,6 +252,8 @@ export interface StreamOption {
   key_hex?: string
   play_url: string
   download_url: string
+  /** MSE 专用代理流：前端 fetch 后逐段 appendBuffer；无则回退原生标签直喂。 */
+  mse_url?: string
 }
 
 export interface PlaybackInfo {

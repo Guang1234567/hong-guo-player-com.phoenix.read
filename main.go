@@ -11,12 +11,10 @@ package main
 
 import (
 	"embed"
-	"io/fs"
 	"log"
 	"net"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -151,52 +149,24 @@ func newApp() (*app, error) {
 
 // assetHandler 组装前端静态资源 + 同源 /api 的 Handler。
 func (a *app) assetHandler() http.Handler {
-	mux := http.NewServeMux()
-	a.apiSrv.RegisterRoutes(mux)
-	// 未匹配 /api 的路径交回 SPA 处理器（内嵌前端 + 历史路由回退）。
-	mux.Handle("/", spaHandler())
-	return withLogging(mux, a.logger)
-}
+	// 框架文件服务器：生产构建从 embed FS 提供前端产物；
+	// dev 构建（wails3 dev 注入 FRONTEND_DEVSERVER_URL）自动反向代理到 Vite，接通 HMR。
+	static := application.AssetFileServerFS(frontendAssets)
 
-// spaHandler 从嵌入的 frontend/dist 提供前端产物；对非静态资源的前端路由
-// 回退到 index.html（vue-router history 模式）。
-func spaHandler() http.Handler {
-	sub, err := fs.Sub(frontendAssets, "frontend/dist")
-	if err != nil {
-		panic(err)
-	}
-	fileServer := http.FileServer(http.FS(sub))
-
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	spa := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 未匹配到具体 /api 路由的请求兜底 404，不落入前端静态处理。
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			http.NotFound(w, r)
 			return
 		}
-		clean := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
-		if clean == "" {
-			clean = "index.html"
-		}
-		if f, openErr := sub.Open(clean); openErr == nil {
-			info, statErr := f.Stat()
-			_ = f.Close()
-			if statErr == nil && !info.IsDir() {
-				if strings.HasPrefix(clean, "assets/") {
-					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-				}
-				fileServer.ServeHTTP(w, r)
-				return
-			}
-		}
-
-		data, readErr := fs.ReadFile(sub, "index.html")
-		if readErr != nil {
-			http.Error(w, "前端产物尚未构建：请先在 frontend 目录执行 npm run build", http.StatusServiceUnavailable)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
-		_, _ = w.Write(data)
+		static.ServeHTTP(w, r)
 	})
+
+	mux := http.NewServeMux()
+	a.apiSrv.RegisterRoutes(mux)
+	// 未匹配 /api 的路径交回前端静态处理器。
+	mux.Handle("/", spa)
+	return withLogging(mux, a.logger)
 }
 
 // serveHTTP 以标准 HTTP 服务承载与桌面窗口相同的同源 handler，
@@ -224,22 +194,28 @@ func withLogging(next http.Handler, logger *log.Logger) http.Handler {
 		start := time.Now()
 		next.ServeHTTP(w, r)
 		if strings.HasPrefix(r.URL.Path, "/api/") {
-			logger.Printf("%s %s -> %s", r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
+			reqURL := r.URL.Path
+			if r.URL.RawQuery != "" {
+				reqURL += "?" + r.URL.RawQuery
+			}
+			logger.Printf("%s %s -> %s", r.Method, reqURL, time.Since(start).Round(time.Millisecond))
 		}
 	})
 }
 
 // debugBrowserArgs 在开发模式（wails3 dev 会设置 FRONTEND_DEVSERVER_URL）
-// 为 WebView2 打开远程调试端口；生产构建不设置该变量，因此不带调试端口。
+// 为 WebView2 打开远程调试端口；也可单独通过 HGPP_DEBUG_PORT 开启，便于对嵌入
+// 产物做 CDP 实测；两者都未设置时不带调试端口。
 func debugBrowserArgs() []string {
-	if os.Getenv("FRONTEND_DEVSERVER_URL") == "" {
+	devURL := os.Getenv("FRONTEND_DEVSERVER_URL")
+	dbgPort := os.Getenv("HGPP_DEBUG_PORT")
+	if devURL == "" && dbgPort == "" {
 		return nil
 	}
-	port := os.Getenv("HGPP_DEBUG_PORT")
-	if port == "" {
-		port = "9222"
+	if dbgPort == "" {
+		dbgPort = "9222"
 	}
-	return []string{"--remote-debugging-port=" + port}
+	return []string{"--remote-debugging-port=" + dbgPort}
 }
 
 func envOr(key, fallback string) string {

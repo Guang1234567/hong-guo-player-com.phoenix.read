@@ -14,7 +14,9 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:8080',
+        // 后端同源 HTTP 服务默认监听 7788（见 main.go HGPP_WEB_ADDR）；
+        // 原生 <video>.src 的媒体 Range 请求走本代理，必须与后端端口一致。
+        target: process.env.HGPP_API_TARGET || 'http://127.0.0.1:7788',
         changeOrigin: true,
       },
     },

@@ -50,6 +50,9 @@ type StreamOption struct {
 	// MSEURL 是专供前端 MediaSource 逐段 appendBuffer 的代理流地址；与
 	// PlayURL（原生 <video>.src 直喂）、DownloadURL（整集下载）相互独立。
 	MSEURL string `json:"mse_url,omitempty"`
+	// VMP4URL 是方案 B 虚拟可寻址 MP4 地址：后端按需回源解密样本，对外伪装成
+	// 完整明文渐进 MP4，原生 <video>.src 直喂即可解码并支持原生拖动进度条。
+	VMP4URL string `json:"vmp4_url,omitempty"`
 }
 
 // PlaybackInfo is returned to the frontend for one episode.
@@ -66,6 +69,7 @@ type PlaybackInfo struct {
 
 type streamEntry struct {
 	token      string
+	seriesID   string // 剧集 id（路由 series 参数透传；兜底用 video_id）
 	episodeID  string
 	definition string
 	codec      string
@@ -117,6 +121,13 @@ type Service struct {
 	moovParsed sync.Map
 	// decryptors 按 keyHex 缓存 CENC-AES-CTR 解密器。
 	decryptors sync.Map
+
+	// vmp4 方案 B 样本明文二级缓存（内存 LRU + 磁盘）。
+	vmp4 *vmp4Cache
+	// vmp4Sessions 按 cacheKey 缓存已构建的虚拟 MP4 会话（布局 + moov 字节）。
+	vmp4Sessions sync.Map
+	// vmp4FetchSem 限制批量回源簇的并发数，避免冷启动一次性打出过多上游 Range。
+	vmp4FetchSem chan struct{}
 }
 
 // Config configures the media proxy/decrypt service.
@@ -186,6 +197,8 @@ func NewService(cfg Config) (*Service, error) {
 		inflight:      make(map[string]*inflightJob),
 		decryptSem:    make(chan struct{}, cfg.MaxConcurrent),
 		imgSem:        make(chan struct{}, 8),
+		vmp4FetchSem:  make(chan struct{}, 4),
+		vmp4:          newVmp4Cache(filepath.Join(cfg.CacheDir, "transparent_proxy"), cfg.MaxCacheMB*1024*1024),
 	}
 
 	go s.cleanupLoop()
@@ -221,6 +234,11 @@ func (s *Service) ClearCache() error {
 	s.playbackCache = make(map[string]*playbackCacheEntry)
 	s.mu.Unlock()
 
+	if s.vmp4 != nil {
+		s.vmp4.Clear()
+		_ = os.RemoveAll(filepath.Join(s.cacheDir, "transparent_proxy"))
+	}
+
 	entries, err := os.ReadDir(s.cacheDir)
 	if err != nil {
 		return err
@@ -234,7 +252,8 @@ func (s *Service) ClearCache() error {
 }
 
 // Resolve resolves playback info for an episode and registers short-lived stream tokens.
-func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID string, forceRefresh bool) (*PlaybackInfo, error) {
+// seriesID 为前端路由携带的剧集 id（用于方案 B 磁盘缓存归拢目录）；为空时回退 video_id。
+func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID, seriesID string, forceRefresh bool) (*PlaybackInfo, error) {
 	now := time.Now()
 	if !forceRefresh {
 		s.mu.RLock()
@@ -294,6 +313,11 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID str
 		}
 	}
 
+	series := strings.TrimSpace(seriesID)
+	if series == "" {
+		series = pb.VideoID
+	}
+
 	options := make([]StreamOption, 0, len(usable))
 	entries := make([]*streamEntry, 0, len(usable))
 	for _, st := range usable {
@@ -311,6 +335,7 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID str
 		protected := st.Protected || (pb.Protected && keyHex != "")
 		entry := &streamEntry{
 			token:      tok,
+			seriesID:   series,
 			episodeID:  episodeID,
 			definition: def,
 			codec:      st.Codec,
@@ -323,6 +348,10 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID str
 			createdAt:  now,
 		}
 		entries = append(entries, entry)
+		vmp4URL := ""
+		if pb.AudioURL == "" {
+			vmp4URL = "/api/vmp4/" + tok
+		}
 		options = append(options, StreamOption{
 			Token:          tok,
 			Definition:     def,
@@ -342,6 +371,7 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID str
 			PlayURL:        "/api/stream/" + tok,
 			DownloadURL:    "/api/stream/" + tok + "?download=1",
 			MSEURL:         "/api/mse/" + tok,
+			VMP4URL:        vmp4URL,
 		})
 	}
 
@@ -720,6 +750,154 @@ func (s *Service) decryptorFor(keyHex string) (*cencDecryptor, error) {
 	return d, nil
 }
 
+// vmp4SamplePlain 经方案 B 二级缓存取单个样本的解密明文；未命中时回源密文并逐样本解密。
+// compute 回调只在缓存未命中的首个并发请求里执行，其余请求 singleflight 复用结果。
+func (s *Service) vmp4SamplePlain(ctx context.Context, entry *streamEntry, vs VirtualSample) ([]byte, error) {
+	return s.vmp4.GetOrCompute(ctx, entry.seriesID, entry.episodeID, vs.Track, vs.SampleIdx, func() ([]byte, error) {
+		end := int64(vs.SrcOffset + uint64(vs.Size) - 1)
+		raw, base, err := s.fetchSourceRange(ctx, entry, int64(vs.SrcOffset), end)
+		if err != nil {
+			return nil, err
+		}
+		slice, err := sliceSampleRange(raw, uint64(base), vs.SrcOffset, uint64(vs.Size))
+		if err != nil {
+			return nil, err
+		}
+		dec, err := s.decryptorFor(entry.keyHex)
+		if err != nil {
+			return nil, err
+		}
+		if dec != nil && len(vs.IV) > 0 {
+			return dec.decrypt(slice, vs.IV, vs.Subs)
+		}
+		return slice, nil
+	})
+}
+
+// vmp4ClusterGap 相邻样本源偏移间隙不超过该阈值即并入同一回源簇；上游样本物理
+// 连续（间隙为 0），留少量容差覆盖盒对齐空洞，避免为每个小音频包单独打一次 Range。
+const vmp4ClusterGap uint64 = 64 << 10
+
+// vmp4Miss 批量取明文时一个未命中样本及其在结果切片中的局部下标。
+type vmp4Miss struct {
+	i  int
+	vs VirtualSample
+}
+
+// clusterMisses 按上游源偏移把未命中样本聚簇（输入须按源偏移升序）；相邻样本首尾
+// 相接或间隙 <= gap 并入同簇，其余另开新簇。
+func clusterMisses(missing []vmp4Miss, gap uint64) [][]vmp4Miss {
+	var clusters [][]vmp4Miss
+	var cur []vmp4Miss
+	clusterEnd := uint64(0)
+	for _, m := range missing {
+		if len(cur) == 0 {
+			cur = append(cur, m)
+			clusterEnd = m.vs.SrcOffset + uint64(m.vs.Size)
+			continue
+		}
+		if m.vs.SrcOffset <= clusterEnd+gap {
+			cur = append(cur, m)
+			if e := m.vs.SrcOffset + uint64(m.vs.Size); e > clusterEnd {
+				clusterEnd = e
+			}
+		} else {
+			clusters = append(clusters, cur)
+			cur = []vmp4Miss{m}
+			clusterEnd = m.vs.SrcOffset + uint64(m.vs.Size)
+		}
+	}
+	if len(cur) > 0 {
+		clusters = append(clusters, cur)
+	}
+	return clusters
+}
+
+// vmp4SamplesPlain 批量取一组样本的解密明文。先查二级缓存，命中直接复用；未命中样本
+// 按上游源偏移聚簇，簇间受限并发、每簇一次 Range 取回整段密文，本地逐样本切片解密并
+// 回填缓存，把冷启动时的 N 次串行上游往返压缩为少量簇请求。
+func (s *Service) vmp4SamplesPlain(ctx context.Context, entry *streamEntry, vs []VirtualSample) ([][]byte, error) {
+	plain := make([][]byte, len(vs))
+	var missing []vmp4Miss
+	for i := range vs {
+		if d, ok := s.vmp4.Peek(entry.seriesID, entry.episodeID, vs[i].Track, vs[i].SampleIdx); ok {
+			plain[i] = d
+		} else {
+			missing = append(missing, vmp4Miss{i, vs[i]})
+		}
+	}
+	if len(missing) == 0 {
+		return plain, nil
+	}
+
+	dec, err := s.decryptorFor(entry.keyHex)
+	if err != nil {
+		return nil, err
+	}
+
+	// 聚簇：vs 按源偏移升序排列；相邻样本首尾相接或间隙 <= 阈值并入同簇。
+	clusters := clusterMisses(missing, vmp4ClusterGap)
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	for _, cl := range clusters {
+		wg.Add(1)
+		s.vmp4FetchSem <- struct{}{}
+		go func(cl []vmp4Miss) {
+			defer wg.Done()
+			defer func() { <-s.vmp4FetchSem }()
+			start := cl[0].vs.SrcOffset
+			last := cl[len(cl)-1].vs
+			end := last.SrcOffset + uint64(last.Size) - 1
+			raw, base, err := s.fetchSourceRange(ctx, entry, int64(start), int64(end))
+			if err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+				return
+			}
+			for _, m := range cl {
+				slice, err := sliceSampleRange(raw, uint64(base), m.vs.SrcOffset, uint64(m.vs.Size))
+				if err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					return
+				}
+				var sample []byte
+				if dec != nil && len(m.vs.IV) > 0 {
+					p, err := dec.decrypt(slice, m.vs.IV, m.vs.Subs)
+					if err != nil {
+						mu.Lock()
+						if firstErr == nil {
+							firstErr = err
+						}
+						mu.Unlock()
+						return
+					}
+					sample = p
+				} else {
+					sample = slice
+				}
+				s.vmp4.Put(entry.seriesID, entry.episodeID, m.vs.Track, m.vs.SampleIdx, sample)
+				mu.Lock()
+				plain[m.i] = sample
+				mu.Unlock()
+			}
+		}(cl)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return plain, nil
+}
+
 // fetchSourceRange 回源上游取 [start,end] 字节（密文或明文），backupURL 依次重试。
 // 返回数据与 Content-Range 对齐后的实际起始偏移；CDN 忽略 Range（200 且无 CR）时按前端策略报错，
 // 避免样本整体错位。
@@ -963,6 +1141,74 @@ func (s *Service) ServeMSEFrag(w http.ResponseWriter, r *http.Request, token str
 	}
 	out := BuildMediaSegment(t.ID, uint32(index+1), samples, payloads)
 	writeMSEBytes(w, out)
+}
+
+// ServeVMP4 方案 B：对外伪装成完整明文渐进 MP4，按浏览器字节 Range 按需回源解密样本。
+// 不建 MSE，原生 <video>.src 直喂即可解码并支持原生拖动进度条。
+func (s *Service) ServeVMP4(w http.ResponseWriter, r *http.Request, token string) {
+	entry, ok := s.lookupEntry(token)
+	if !ok || time.Now().After(entry.expiresAt) {
+		http.Error(w, "stream token expired or not found", http.StatusNotFound)
+		return
+	}
+	if isUnsupportedCodec(entry.codec) {
+		http.Error(w, "该清晰度为私有编码(bytevc2)，暂不支持播放", http.StatusNotImplemented)
+		return
+	}
+	// 独立音轨仍走旧 ffmpeg 兜底，不进入按需解密虚拟 MP4 链路。
+	if entry.audioURL != "" {
+		http.Error(w, "separate audio track unsupported in vmp4", http.StatusNotImplemented)
+		return
+	}
+
+	se, err := s.vmp4Session(r.Context(), entry)
+	if err != nil {
+		http.Error(w, "moov unavailable", http.StatusNotFound)
+		return
+	}
+	total := se.TotalBytes()
+	if total == 0 {
+		http.Error(w, "empty media", http.StatusNotFound)
+		return
+	}
+
+	rng := parseByteRange(r.Header.Get("Range"), total)
+	if rng.bad {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", total))
+		http.Error(w, "range unsatisfiable", http.StatusRequestedRangeNotSatisfiable)
+		return
+	}
+
+	w.Header().Set("Content-Type", "video/mp4")
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Cache-Control", "private, max-age=1800")
+
+	// 无 Range：整集流式分块回吐，写一批刷新一批，不在内存拼装整集明文。
+	if !rng.valid {
+		w.Header().Set("Content-Length", strconv.FormatInt(int64(total), 10))
+		w.WriteHeader(http.StatusOK)
+		if err := se.writeFull(r.Context(), w, s); err != nil {
+			s.logger.Printf("vmp4 full stream failed (episode=%s): %v", entry.episodeID, err)
+		}
+		return
+	}
+
+	// 有 Range：只取请求区间，量小，内存切片后一次性回写。
+	body, err := se.readRange(r.Context(), s, rng.lo, rng.hi)
+	if err != nil {
+		if errors.Is(err, ErrRangeUnsatisfiable) {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", total))
+			http.Error(w, "range unsatisfiable", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		s.logger.Printf("vmp4 read failed (episode=%s): %v", entry.episodeID, err)
+		http.Error(w, "vmp4 read failed", http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", rng.lo, rng.hi, total))
+	w.Header().Set("Content-Length", strconv.FormatInt(int64(len(body)), 10))
+	w.WriteHeader(http.StatusPartialContent)
+	_, _ = w.Write(body)
 }
 
 func writeMSEBytes(w http.ResponseWriter, body []byte) {
@@ -1354,6 +1600,10 @@ func (s *Service) cleanupLoop() {
 		}
 		s.mu.Unlock()
 		s.evictCacheIfNeeded()
+		if s.vmp4 != nil {
+			s.vmp4.evictDisk()
+		}
+		s.pruneVmp4Sessions()
 	}
 }
 

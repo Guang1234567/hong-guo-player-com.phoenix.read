@@ -74,6 +74,7 @@ type GopSegment struct {
 type ParsedMp4 struct {
 	DurationSec    float64
 	MvhdTimescale  uint32
+	MvhdBox       []byte // 原始 mvhd 盒字节（渐进 moov 复用，保留真实 timescale/duration）
 	VideoTrack     *ParsedTrack
 	AudioTrack     *ParsedTrack
 	Segments       []GopSegment
@@ -98,6 +99,9 @@ func ParseMoov(buf []byte) (*ParsedMp4, error) {
 		out.MvhdTimescale = f.Moov.Mvhd.Timescale
 		if out.MvhdTimescale > 0 {
 			out.DurationSec = float64(f.Moov.Mvhd.Duration) / float64(out.MvhdTimescale)
+		}
+		if mb, err := boxBytes(f.Moov.Mvhd); err == nil {
+			out.MvhdBox = mb
 		}
 	}
 

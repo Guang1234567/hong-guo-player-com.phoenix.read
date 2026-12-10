@@ -254,6 +254,8 @@ export interface StreamOption {
   download_url: string
   /** MSE 专用代理流：前端 fetch 后逐段 appendBuffer；无则回退原生标签直喂。 */
   mse_url?: string
+  /** 方案 B 虚拟可寻址 MP4：后端按需回源解密，原生 <video>.src 直喂，支持原生 Range 拖动。 */
+  vmp4_url?: string
 }
 
 export interface PlaybackInfo {
@@ -382,10 +384,13 @@ export const api = {
   personWorks: (id: string, cursor = '') =>
     request<Page<Work>>(`/api/person/${encodeURIComponent(id)}/works${qs({ cursor })}`),
 
-  resolvePlayback: (episodeId: string, refresh = false) =>
-    request<PlaybackInfo>(
-      `/api/episodes/${encodeURIComponent(episodeId)}/play${refresh ? '?refresh=1' : ''}`,
-    ),
+  resolvePlayback: (episodeId: string, seriesId?: string, refresh = false) => {
+    const qs: string[] = [];
+    if (refresh) qs.push('refresh=1');
+    if (seriesId) qs.push(`series=${encodeURIComponent(seriesId)}`);
+    const q = qs.length ? `?${qs.join('&')}` : '';
+    return request<PlaybackInfo>(`/api/episodes/${encodeURIComponent(episodeId)}/play${q}`);
+  },
 }
 
 export function formatCount(n?: number): string {

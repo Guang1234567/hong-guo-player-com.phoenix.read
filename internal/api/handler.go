@@ -146,6 +146,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/mse/{token}/manifest", s.handleMSEManifest)
 	mux.HandleFunc("GET /api/mse/{token}/init", s.handleMSEInit)
 	mux.HandleFunc("GET /api/mse/{token}/frag/{index}", s.handleMSEFrag)
+	// 方案 B 虚拟可寻址 MP4：原生 <video>.src 直喂，按需 Range 回源解密。
+	mux.HandleFunc("GET /api/vmp4/{token}", s.handleVMP4)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -727,7 +729,8 @@ func (s *Server) handleResolvePlayback(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	id := r.PathValue("id")
 	force := r.URL.Query().Get("refresh") == "1"
-	info, err := s.media.Resolve(ctx, s.getClient(), id, force)
+	series := r.URL.Query().Get("series")
+	info, err := s.media.Resolve(ctx, s.getClient(), id, series, force)
 	if err != nil {
 		writeSDKError(w, err)
 		return
@@ -753,6 +756,10 @@ func (s *Server) handleMSEInit(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMSEFrag(w http.ResponseWriter, r *http.Request) {
 	s.media.ServeMSEFrag(w, r, r.PathValue("token"))
+}
+
+func (s *Server) handleVMP4(w http.ResponseWriter, r *http.Request) {
+	s.media.ServeVMP4(w, r, r.PathValue("token"))
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {

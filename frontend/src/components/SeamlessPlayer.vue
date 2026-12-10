@@ -317,6 +317,34 @@ async function loadIntoSlot(
     el.muted = true
   }
 
+  // 方案 B：虚拟可寻址 MP4，原生 <video>.src 直喂；后端按需回源解密样本，不建 MSE，
+  // 浏览器按渐进 MP4 发字节 Range，原生拖动进度条。显式切换引擎时不接管，仍走工厂链路。
+  if (!forceMode && stream.vmp4_url && !stream.audio_url) {
+    const resume = startSec > 2 ? startSec : 0
+    el.preload = 'auto'
+    el.addEventListener('loadedmetadata', function onMeta() {
+      el.removeEventListener('loadedmetadata', onMeta)
+      if (resume > 0 && Number.isFinite(el.duration)) el.currentTime = resume
+    })
+    el.src = stream.vmp4_url
+    el.load()
+    slotSrc.value[slot] = `vmp4://${stream.token}`
+    slotMode[slot] = null
+    if (slot === activeSlot.value) {
+      streamOffsetSec.value = resume
+      currentTime.value = resume
+      bufferedEnd.value = resume
+      duration.value = props.durationHint || props.currentEpisode?.duration_seconds || 0
+      emit('mode-change', 'proxy')
+      if (autoplay) {
+        el.play().catch(() => {})
+      } else {
+        isPlaying.value = false
+      }
+    }
+    return
+  }
+
   // 工厂按偏好 / ffmpeg 可用性 / 流条件选择 direct 或 proxy 引擎；二者互斥。
   const player = createPlayer(el, stream, forceMode)
   if (player) {

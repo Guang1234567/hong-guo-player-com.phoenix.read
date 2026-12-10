@@ -286,7 +286,7 @@ async function selectEpisode(ep: Episode, refresh = false) {
   selectedToken.value = ''
 
   try {
-    const info = await api.resolvePlayback(ep.id, refresh)
+    const info = await api.resolvePlayback(ep.id, seriesId.value, refresh)
     if (currentEpisode.value?.id !== ep.id) return
     playback.value = info
     const chosen = pickMatchingStream(info)
@@ -307,7 +307,7 @@ async function handlePreloadNext() {
   if (nextPlayback.value?.episode_id === nxt.id) return
   nextEpisodeForPreload.value = nxt
   try {
-    const info = await api.resolvePlayback(nxt.id)
+    const info = await api.resolvePlayback(nxt.id, seriesId.value)
     if (nextEpisode.value?.id === nxt.id) {
       nextPlayback.value = info
     }

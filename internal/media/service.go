@@ -22,6 +22,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/parallel"
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/singleflight"
 	"github.com/beilunyang/openhongguo/sdk"
 	"github.com/beilunyang/openhongguo/sdk/model"
 )
@@ -109,8 +111,8 @@ type Service struct {
 	inflightMu sync.Mutex
 	inflight   map[string]*inflightJob
 
-	decryptSem chan struct{}
-	imgSem     chan struct{}
+	decryptSem *parallel.Semaphore
+	imgSem     *parallel.Semaphore
 
 	// clearInflight 缓存整集明文渐进 MP4 解密落盘的单飞通道，key 为 cacheKey。
 	clearInflight sync.Map
@@ -127,7 +129,10 @@ type Service struct {
 	// vmp4Sessions 按 cacheKey 缓存已构建的虚拟 MP4 会话（布局 + moov 字节）。
 	vmp4Sessions sync.Map
 	// vmp4FetchSem 限制批量回源簇的并发数，避免冷启动一次性打出过多上游 Range。
-	vmp4FetchSem chan struct{}
+	vmp4FetchSem *parallel.Semaphore
+	// clusterFlight 批量回源簇单飞去重：同一区间并发只回源一次，等待者复用首取者
+	// 拉回的密文段，本地各自切片解密，不重复发上游 Range。
+	clusterFlight *singleflight.Group[clusterResult]
 }
 
 // Config configures the media proxy/decrypt service.
@@ -195,9 +200,10 @@ func NewService(cfg Config) (*Service, error) {
 		tokens:        make(map[string]*streamEntry),
 		playbackCache: make(map[string]*playbackCacheEntry),
 		inflight:      make(map[string]*inflightJob),
-		decryptSem:    make(chan struct{}, cfg.MaxConcurrent),
-		imgSem:        make(chan struct{}, 8),
-		vmp4FetchSem:  make(chan struct{}, 4),
+		decryptSem:    parallel.NewSemaphore(cfg.MaxConcurrent),
+		imgSem:        parallel.NewSemaphore(8),
+		vmp4FetchSem:  parallel.NewSemaphore(4),
+		clusterFlight: singleflight.New[clusterResult](),
 		vmp4:          newVmp4Cache(filepath.Join(cfg.CacheDir, "transparent_proxy"), cfg.MaxCacheMB*1024*1024),
 	}
 
@@ -561,12 +567,10 @@ func (s *Service) ensureClearFile(ctx context.Context, entry *streamEntry) (stri
 	s.clearInflight.Store(key, ch)
 	defer func() { close(ch); s.clearInflight.Delete(key) }()
 
-	select {
-	case s.decryptSem <- struct{}{}:
-		defer func() { <-s.decryptSem }()
-	case <-ctx.Done():
-		return "", ctx.Err()
+	if err := s.decryptSem.Acquire(ctx); err != nil {
+		return "", err
 	}
+	defer s.decryptSem.Release()
 
 	if info, err := os.Stat(path); err == nil && info.Size() > 0 {
 		return path, nil
@@ -750,30 +754,6 @@ func (s *Service) decryptorFor(keyHex string) (*cencDecryptor, error) {
 	return d, nil
 }
 
-// vmp4SamplePlain 经方案 B 二级缓存取单个样本的解密明文；未命中时回源密文并逐样本解密。
-// compute 回调只在缓存未命中的首个并发请求里执行，其余请求 singleflight 复用结果。
-func (s *Service) vmp4SamplePlain(ctx context.Context, entry *streamEntry, vs VirtualSample) ([]byte, error) {
-	return s.vmp4.GetOrCompute(ctx, entry.seriesID, entry.episodeID, vs.Track, vs.SampleIdx, func() ([]byte, error) {
-		end := int64(vs.SrcOffset + uint64(vs.Size) - 1)
-		raw, base, err := s.fetchSourceRange(ctx, entry, int64(vs.SrcOffset), end)
-		if err != nil {
-			return nil, err
-		}
-		slice, err := sliceSampleRange(raw, uint64(base), vs.SrcOffset, uint64(vs.Size))
-		if err != nil {
-			return nil, err
-		}
-		dec, err := s.decryptorFor(entry.keyHex)
-		if err != nil {
-			return nil, err
-		}
-		if dec != nil && len(vs.IV) > 0 {
-			return dec.decrypt(slice, vs.IV, vs.Subs)
-		}
-		return slice, nil
-	})
-}
-
 // vmp4ClusterGap 相邻样本源偏移间隙不超过该阈值即并入同一回源簇；上游样本物理
 // 连续（间隙为 0），留少量容差覆盖盒对齐空洞，避免为每个小音频包单独打一次 Range。
 const vmp4ClusterGap uint64 = 64 << 10
@@ -813,9 +793,22 @@ func clusterMisses(missing []vmp4Miss, gap uint64) [][]vmp4Miss {
 	return clusters
 }
 
+// clusterResult 一次回源簇取回的密文段，以及 Content-Range 对齐后的实际起始偏移。
+type clusterResult struct {
+	raw  []byte
+	base int64
+}
+
+// vmp4ClusterKey 以剧集 + 回源字节区间作为簇单飞键；仅合并区间完全相同的并发簇，
+// 边界略有差异的重叠簇不强行共享（各自回源，影响很小）。
+func vmp4ClusterKey(series, episode string, start, end uint64) string {
+	return fmt.Sprintf("%s/%s/%d-%d", vmp4SafeID(series), vmp4SafeID(episode), start, end)
+}
+
 // vmp4SamplesPlain 批量取一组样本的解密明文。先查二级缓存，命中直接复用；未命中样本
 // 按上游源偏移聚簇，簇间受限并发、每簇一次 Range 取回整段密文，本地逐样本切片解密并
-// 回填缓存，把冷启动时的 N 次串行上游往返压缩为少量簇请求。
+// 回填缓存，把冷启动时的 N 次串行上游往返压缩为少量簇请求。同区间并发簇经 singleflight
+// 合并到一次回源，其余等待首取者的密文段复用。
 func (s *Service) vmp4SamplesPlain(ctx context.Context, entry *streamEntry, vs []VirtualSample) ([][]byte, error) {
 	plain := make([][]byte, len(vs))
 	stat := vmp4SourceStatFromCtx(ctx)
@@ -841,63 +834,62 @@ func (s *Service) vmp4SamplesPlain(ctx context.Context, entry *streamEntry, vs [
 	// 聚簇：vs 按源偏移升序排列；相邻样本首尾相接或间隙 <= 阈值并入同簇。
 	clusters := clusterMisses(missing, vmp4ClusterGap)
 
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var firstErr error
+	// fillCluster 从已回源的密文段切片解密簇内样本，回填缓存与结果切片；
+	// 返回首个切片 / 解密错误。各 goroutine 写入 plain 的下标互不重叠，无需互斥。
+	fillCluster := func(cl []vmp4Miss, raw []byte, base int64) error {
+		for _, m := range cl {
+			slice, err := sliceSampleRange(raw, uint64(base), m.vs.SrcOffset, uint64(m.vs.Size))
+			if err != nil {
+				return err
+			}
+			var sample []byte
+			if dec != nil && len(m.vs.IV) > 0 {
+				p, err := dec.decrypt(slice, m.vs.IV, m.vs.Subs)
+				if err != nil {
+					return err
+				}
+				sample = p
+			} else {
+				sample = slice
+			}
+			s.vmp4.Put(entry.seriesID, entry.episodeID, m.vs.Track, m.vs.SampleIdx, sample)
+			plain[m.i] = sample
+			stat.add(srcCDN)
+		}
+		return nil
+	}
+
+	eg, gctx := parallel.WithContext(ctx)
 	for _, cl := range clusters {
-		wg.Add(1)
-		s.vmp4FetchSem <- struct{}{}
-		go func(cl []vmp4Miss) {
-			defer wg.Done()
-			defer func() { <-s.vmp4FetchSem }()
+		cl := cl
+		eg.Go(func() error {
 			start := cl[0].vs.SrcOffset
 			last := cl[len(cl)-1].vs
 			end := last.SrcOffset + uint64(last.Size) - 1
-			raw, base, err := s.fetchSourceRange(ctx, entry, int64(start), int64(end))
+			key := vmp4ClusterKey(entry.seriesID, entry.episodeID, start, end)
+
+			// 同区间并发只回源一次：首取者占信号量回源，其余等待复用其密文段，
+			// 不重复占用回源信号量、不发 Range。
+			res, err := s.clusterFlight.Do(gctx, key, func() (clusterResult, error) {
+				var res clusterResult
+				ferr := s.vmp4FetchSem.Run(gctx, func() error {
+					raw, base, ferr := s.fetchSourceRange(gctx, entry, int64(start), int64(end))
+					if ferr != nil {
+						return ferr
+					}
+					res = clusterResult{raw: raw, base: base}
+					return nil
+				})
+				return res, ferr
+			})
 			if err != nil {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				mu.Unlock()
-				return
+				return err
 			}
-			for _, m := range cl {
-				slice, err := sliceSampleRange(raw, uint64(base), m.vs.SrcOffset, uint64(m.vs.Size))
-				if err != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = err
-					}
-					mu.Unlock()
-					return
-				}
-				var sample []byte
-				if dec != nil && len(m.vs.IV) > 0 {
-					p, err := dec.decrypt(slice, m.vs.IV, m.vs.Subs)
-					if err != nil {
-						mu.Lock()
-						if firstErr == nil {
-							firstErr = err
-						}
-						mu.Unlock()
-						return
-					}
-					sample = p
-				} else {
-					sample = slice
-				}
-				s.vmp4.Put(entry.seriesID, entry.episodeID, m.vs.Track, m.vs.SampleIdx, sample)
-				mu.Lock()
-				plain[m.i] = sample
-				stat.add(srcCDN)
-				mu.Unlock()
-			}
-		}(cl)
+			return fillCluster(cl, res.raw, res.base)
+		})
 	}
-	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
+	if err := eg.Wait(); err != nil {
+		return nil, err
 	}
 	return plain, nil
 }
@@ -1537,13 +1529,11 @@ func (s *Service) ensureDecryptedFile(ctx context.Context, entry *streamEntry) (
 		decCtx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 		defer cancel()
 
-		select {
-		case s.decryptSem <- struct{}{}:
-			defer func() { <-s.decryptSem }()
-		case <-decCtx.Done():
-			job.err = decCtx.Err()
+		if err := s.decryptSem.Acquire(decCtx); err != nil {
+			job.err = err
 			return
 		}
+		defer s.decryptSem.Release()
 
 		if info, err := os.Stat(finalPath); err == nil && info.Size() > 0 {
 			job.path = finalPath

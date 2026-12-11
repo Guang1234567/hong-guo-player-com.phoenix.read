@@ -2,7 +2,6 @@ package media
 
 import (
 	"container/list"
-	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,15 +11,14 @@ import (
 	"time"
 )
 
-// 阶段 3：方案 B 样本明文二级缓存（内存 LRU + 磁盘落盘）+ singleflight。
+// 阶段 3：方案 B 样本明文二级缓存（内存 LRU + 磁盘落盘）。
 //
 // 缓存单元为单个解密后的样本（视频帧 / 音频包），键为
 // `<seriesID>/<episodeID>/<track>/<sampleIdx>`。
 // 磁盘目录布局：`<root>/<seriesID>/<episodeID>/<track>-<idx>.bin`，
 // 同一部剧（series）的多集归拢到一级目录下。
 //
-// 读取顺序：内存 → 磁盘 → 回源解密（compute 回调，由 Service 注入）。
-// 同一键并发未命中时，singleflight 只允许一个回源解密，其余等待结果后复用。
+// 只做命中查询与回填（内存 → 磁盘）；回源解密与并发去重由 Service 批量簇路径负责。
 
 const (
 	// vmp4MemMaxBytes 内存 LRU 软上限；一集明文样本通常数 MB，这里预留多集余量。
@@ -36,23 +34,15 @@ type vmp4MemEntry struct {
 	elem *list.Element
 }
 
-type vmp4Flight struct {
-	done chan struct{}
-	data []byte
-	err  error
-}
-
 type vmp4Cache struct {
-	root      string // transparent_proxy 根目录
-	memMax    int64  // 内存字节上限
-	diskMax   int64  // 磁盘字节上限
+	root    string // transparent_proxy 根目录
+	memMax  int64  // 内存字节上限
+	diskMax int64  // 磁盘字节上限
 
 	mu       sync.Mutex
 	mem      map[string]*vmp4MemEntry
 	lru      *list.List
 	memBytes int64
-
-	inflight sync.Map // key -> *vmp4Flight
 }
 
 func newVmp4Cache(root string, diskMaxBytes int64) *vmp4Cache {
@@ -169,7 +159,7 @@ func (c *vmp4Cache) diskPut(path string, data []byte) error {
 	return nil
 }
 
-// Peek 只读查询样本明文：内存 → 磁盘；命中则回填内存。不回源、不 singleflight。
+// Peek 只读查询样本明文：内存 → 磁盘；命中则回填内存。不回源、不做并发去重。
 // 供批量回源路径先区分命中 / 未命中样本。
 func (c *vmp4Cache) Peek(series, episode, track string, idx int) ([]byte, bool) {
 	data, _, ok := c.peekSource(series, episode, track, idx)
@@ -193,80 +183,6 @@ func (c *vmp4Cache) peekSource(series, episode, track string, idx int) ([]byte, 
 func (c *vmp4Cache) Put(series, episode, track string, idx int, data []byte) {
 	c.memPut(c.memKey(series, episode, track, idx), data)
 	_ = c.diskPut(c.diskPath(series, episode, track, idx), data)
-}
-
-// GetOrCompute 三级取样本明文：内存 → 磁盘 → compute；singleflight 合并并发回源。
-func (c *vmp4Cache) GetOrCompute(
-	ctx context.Context,
-	series, episode, track string, idx int,
-	compute func() ([]byte, error),
-) ([]byte, error) {
-	key := c.memKey(series, episode, track, idx)
-	dPath := c.diskPath(series, episode, track, idx)
-
-	if data, ok := c.memGet(key); ok {
-		return data, nil
-	}
-
-	// singleflight：已在飞则等待首个执行者的结果。
-	if f, ok := c.inflight.Load(key); ok {
-		fl := f.(*vmp4Flight)
-		select {
-		case <-fl.done:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-		if fl.err != nil {
-			return nil, fl.err
-		}
-		c.memPut(key, fl.data)
-		return fl.data, nil
-	}
-
-	fl := &vmp4Flight{done: make(chan struct{})}
-	actual, loaded := c.inflight.LoadOrStore(key, fl)
-	if loaded {
-		fl = actual.(*vmp4Flight)
-		select {
-		case <-fl.done:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-		if fl.err != nil {
-			return nil, fl.err
-		}
-		c.memPut(key, fl.data)
-		return fl.data, nil
-	}
-
-	go func() {
-		defer func() {
-			close(fl.done)
-			c.inflight.Delete(key)
-		}()
-		// 磁盘命中则直接回填内存。
-		if data, ok := c.diskGet(dPath); ok {
-			fl.data = data
-			c.memPut(key, data)
-			return
-		}
-		data, err := compute()
-		if err != nil {
-			fl.err = err
-			return
-		}
-		// 落盘失败不阻断播放：内存仍保留本次结果。
-		_ = c.diskPut(dPath, data)
-		c.memPut(key, data)
-		fl.data = data
-	}()
-
-	select {
-	case <-fl.done:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	return fl.data, fl.err
 }
 
 type diskItem struct {

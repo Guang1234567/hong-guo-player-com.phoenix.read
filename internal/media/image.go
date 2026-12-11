@@ -165,12 +165,10 @@ func (s *Service) fetchAndCacheImage(ctx context.Context, raw string, u *url.URL
 }
 
 func (s *Service) transcodeHEICToJPEG(ctx context.Context, data []byte, imgDir, key string) (string, error) {
-	select {
-	case s.imgSem <- struct{}{}:
-		defer func() { <-s.imgSem }()
-	case <-ctx.Done():
-		return "", ctx.Err()
+	if err := s.imgSem.Acquire(ctx); err != nil {
+		return "", err
 	}
+	defer s.imgSem.Release()
 
 	inPath := filepath.Join(imgDir, key+"."+randomToken()[:6]+".in.heic")
 	outTmp := filepath.Join(imgDir, key+"."+randomToken()[:6]+".out.jpg")

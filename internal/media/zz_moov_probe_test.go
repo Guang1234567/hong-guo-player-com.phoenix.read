@@ -189,25 +189,24 @@ func TestZZMoovProbe(t *testing.T) {
 	if len(layout3.Samples) < n3 {
 		n3 = len(layout3.Samples)
 	}
-	for i := 0; i < n3; i++ {
-		vs := layout3.Samples[i]
-		plain, err := s.vmp4SamplePlain(context.Background(), entry, vs)
-		if err != nil {
-			t.Fatalf("vmp4SamplePlain[%d]: %v", i, err)
-		}
-		if uint32(len(plain)) != vs.Size {
-			t.Errorf("sample %d plain size=%d want=%d", i, len(plain), vs.Size)
+	batch := layout3.Samples[:n3]
+	plain, err := s.vmp4SamplesPlain(context.Background(), entry, batch)
+	if err != nil {
+		t.Fatalf("vmp4SamplesPlain: %v", err)
+	}
+	for i, vs := range batch {
+		if uint32(len(plain[i])) != vs.Size {
+			t.Errorf("sample %d plain size=%d want=%d", i, len(plain[i]), vs.Size)
 		}
 	}
 	// 第二轮：命中缓存，结果长度仍须与样本一致。
-	for i := 0; i < n3; i++ {
-		vs := layout3.Samples[i]
-		plain2, err := s.vmp4SamplePlain(context.Background(), entry, vs)
-		if err != nil {
-			t.Fatalf("cache read[%d]: %v", i, err)
-		}
-		if uint32(len(plain2)) != vs.Size {
-			t.Errorf("cached sample %d size=%d want=%d", i, len(plain2), vs.Size)
+	plain2, err := s.vmp4SamplesPlain(context.Background(), entry, batch)
+	if err != nil {
+		t.Fatalf("cache read: %v", err)
+	}
+	for i, vs := range batch {
+		if uint32(len(plain2[i])) != vs.Size {
+			t.Errorf("cached sample %d size=%d want=%d", i, len(plain2[i]), vs.Size)
 		}
 	}
 	diskRoot := filepath.Join(cacheDir, "transparent_proxy", entry.seriesID, entry.episodeID)

@@ -66,9 +66,9 @@ func (s *Service) Logf(format string, args ...any) {
 	s.logger.Printf(format, args...)
 }
 
-// ServeVMP4 方案 B HTTP 入口：token 校验与编码 / 音轨兜底判定留在 media，
+// ServeVMP4Play 方案 B HTTP 入口：token 校验与编码 / 音轨兜底判定留在 media，
 // 随后把 Source 交给 vmp4 子包管理器做会话构建与字节 Range 分发。
-func (s *Service) ServeVMP4(w http.ResponseWriter, r *http.Request, token string) {
+func (s *Service) ServeVMP4Play(w http.ResponseWriter, r *http.Request, token string) {
 	entry, ok := s.lookupEntry(token)
 	if !ok || time.Now().After(entry.expiresAt) {
 		http.Error(w, "stream token expired or not found", http.StatusNotFound)

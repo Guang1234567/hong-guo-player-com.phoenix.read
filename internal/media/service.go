@@ -349,7 +349,7 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID, se
 		entries = append(entries, entry)
 		vmp4URL := ""
 		if pb.AudioURL == "" {
-			vmp4URL = "/api/vmp4/" + tok
+			vmp4URL = "/api/vmp4/play/" + tok
 		}
 		options = append(options, StreamOption{
 			Token:          tok,

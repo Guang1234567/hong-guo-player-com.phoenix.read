@@ -269,26 +269,34 @@ func sampleOffsets(stbl *mp4.StblBox, sizes []uint32) ([]uint64, error) {
 }
 
 // locateMoov 在 prefix 字节里按顶层盒顺序定位 moov，返回其起始偏移与尺寸（对齐前端 locateMoovBox）。
+// 尺寸全程按 64 位解析：size==1 读 +8 起的 largesize（支持超过 4GB 的大盒）；size==0 表示盒延伸到缓冲末尾。
 func locateMoov(buf []byte) (start, size uint64, ok bool) {
 	pos := 0
 	for pos+8 <= len(buf) {
-		sz := binary.BigEndian.Uint32(buf[pos:])
+		sz := uint64(binary.BigEndian.Uint32(buf[pos:]))
 		typ := string(buf[pos+4 : pos+8])
 		hdr := 8
-		if sz == 1 { // 64-bit 盒
+		switch {
+		case sz == 1: // 64-bit 大盒：真实大小存放在 type 之后的 largesize 字段
 			if pos+16 > len(buf) {
 				return 0, 0, false
 			}
-			sz = uint32(binary.BigEndian.Uint64(buf[pos+8:]))
+			sz = binary.BigEndian.Uint64(buf[pos+8:])
 			hdr = 16
+		case sz == 0: // 顶层盒延伸到文件（此处按缓冲）末尾
+			sz = uint64(len(buf) - pos)
 		}
-		if int(sz) < hdr {
+		if sz < uint64(hdr) {
 			return 0, 0, false
 		}
 		if typ == "moov" {
-			return uint64(pos), uint64(sz), true
+			return uint64(pos), sz, true
 		}
-		pos += int(sz)
+		next := uint64(pos) + sz
+		if next >= uint64(len(buf)) {
+			break
+		}
+		pos = int(next)
 	}
 	return 0, 0, false
 }

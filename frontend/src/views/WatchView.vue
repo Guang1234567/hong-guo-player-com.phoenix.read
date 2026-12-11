@@ -510,8 +510,10 @@ onBeforeUnmount(() => {
                 <option :value="2">2.0x</option>
               </select>
 
+              <!-- 播放模式（后端代理 / 前端直连）切换控件已隐藏：当前统一走 vmp4 流式解码；切换逻辑与偏好保留未删。 -->
               <select
                 v-if="runtimeStore.ffmpegAvailable !== false"
+                style="display: none"
                 class="ctrl-select"
                 aria-label="播放模式"
                 :value="prefsStore.playbackMode"

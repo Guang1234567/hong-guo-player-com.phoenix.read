@@ -169,12 +169,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":               true,
 		"ffmpeg_available": s.media.FFmpegAvailable(),
-		"signer_mode":     signerMode(signerURL),
-		"signer_url":      signerURL,
+		"signer_mode":      signerMode(signerURL),
+		"signer_url":       signerURL,
 		"has_signer_token": hasToken,
-		"cache_files":     files,
-		"cache_bytes":     bytesCount,
-		"media_base":      s.mediaBase,
+		"cache_files":      files,
+		"cache_bytes":      bytesCount,
+		"media_base":       s.mediaBase,
 	})
 }
 

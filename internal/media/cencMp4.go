@@ -35,8 +35,8 @@ type Mp4Sample struct {
 	CtsOffset  int32
 	Duration   uint32
 	IsSync     bool
-	IV         []byte               // 每样本 IV（CENC），未保护时为 nil
-	Subsamples []SubsampleRange    // subsample 加密分段；nil 表示整样本按流加密
+	IV         []byte           // 每样本 IV（CENC），未保护时为 nil
+	Subsamples []SubsampleRange // subsample 加密分段；nil 表示整样本按流加密
 }
 
 // ParsedTrack 解析出的一条轨（视频或音频，对齐上游 ParsedTrack）。
@@ -46,8 +46,8 @@ type ParsedTrack struct {
 	Timescale uint32
 	Duration  uint64
 
-	Encrypted bool   // 该轨是否为 CENC 加密
-	IVSize    byte   // tenc 默认每样本 IV 长度（8 或 16）
+	Encrypted bool // 该轨是否为 CENC 加密
+	IVSize    byte // tenc 默认每样本 IV 长度（8 或 16）
 
 	TkhdBox        []byte // 原始盒字节（组 init 时复用，duration 清零）
 	MdhdBox        []byte
@@ -72,12 +72,12 @@ type GopSegment struct {
 
 // ParsedMp4 解析结果（对齐上游 ParsedMp4）。
 type ParsedMp4 struct {
-	DurationSec    float64
-	MvhdTimescale  uint32
+	DurationSec   float64
+	MvhdTimescale uint32
 	MvhdBox       []byte // 原始 mvhd 盒字节（渐进 moov 复用，保留真实 timescale/duration）
-	VideoTrack     *ParsedTrack
-	AudioTrack     *ParsedTrack
-	Segments       []GopSegment
+	VideoTrack    *ParsedTrack
+	AudioTrack    *ParsedTrack
+	Segments      []GopSegment
 }
 
 // --- moov / 样本表解析（mp4ff） -------------------------------------------
@@ -275,8 +275,8 @@ func parseTrack(t *mp4.TrakBox) (*ParsedTrack, error) {
 		MdhdBox:        mdhdBox,
 		HdlrBox:        hdlrBox,
 		MediaHeaderBox: mediaHeaderBox,
-		CleanStsdBox:  cleanStsdBox,
-		Samples:       ms,
+		CleanStsdBox:   cleanStsdBox,
+		Samples:        ms,
 	}, nil
 }
 
@@ -490,7 +490,7 @@ func (t *ParsedTrack) BuildInitSegment() []byte {
 	mp4PutU32(mvhdBody, 8, t.Timescale)
 	mp4PutU32(mvhdBody, 12, 0)
 	mp4PutU32(mvhdBody, 16, 0x00010000) // rate 1.0
-	mvhdBody[20] = 0x01                  // volume 1.0
+	mvhdBody[20] = 0x01                 // volume 1.0
 	mp4PutU32(mvhdBody, 32, 0x00010000)
 	mp4PutU32(mvhdBody, 48, 0x00010000)
 	mp4PutU32(mvhdBody, 64, 0x40000000)

@@ -14,6 +14,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -171,7 +172,9 @@ func (a *app) assetHandler() http.Handler {
 	a.apiSrv.RegisterRoutes(mux)
 	// 未匹配 /api 的路径交回前端静态处理器。
 	mux.Handle("/", spa)
-	return withLogging(mux, a.logger)
+	// CORS 包在最外层：生产窗口内 fetch（含下载接口）从 wails.localhost 直连裸 TCP
+	// 127.0.0.1:7788 属跨源；scheme 同源访问不带 Origin，不受影响。
+	return withCORS(withLogging(mux, a.logger))
 }
 
 // serveHTTP 以标准 HTTP 服务承载与桌面窗口相同的同源 handler，
@@ -225,6 +228,42 @@ func withLogging(next http.Handler, logger *log.Logger) http.Handler {
 		}
 		logger.Println(line)
 	})
+}
+
+// withCORS 为裸 TCP 跨源访问补跨源响应头。生产 Wails 窗口页面 origin 为
+// http://wails.localhost，而媒体/下载 fetch 直连本地 127.0.0.1:7788，浏览器按跨源
+// 处理；scheme 同源请求不带 Origin，这里不做任何改动。预检 OPTIONS 直接应答，不下游分发。
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		if origin != "" && corsAllowedOrigin(origin) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+			// 页面从普通来源访问回环私有地址时，Chromium 私有网络访问(PNA)要求该声明。
+			w.Header().Set("Access-Control-Allow-Private-Network", "true")
+		}
+		if r.Method == http.MethodOptions {
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			w.Header().Set("Access-Control-Allow-Private-Network", "true")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// corsAllowedOrigin 放行嵌入窗口与本地开发/回环来源，其余跨源来源不回显允许头。
+func corsAllowedOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	switch u.Hostname() {
+	case "wails.localhost", "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	return false
 }
 
 // debugBrowserArgs 在开发模式（wails3 dev 会设置 FRONTEND_DEVSERVER_URL）

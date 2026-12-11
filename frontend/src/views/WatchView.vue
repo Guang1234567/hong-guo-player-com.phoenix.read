@@ -159,8 +159,42 @@ const downloadHref = computed(() => {
 const ffmpegOk = computed(() => runtimeStore.value.ffmpegAvailable !== false)
 // 当前流是否必须依赖 ffmpeg（加密带 key / 音视频分离）；明文片为 false
 const currentNeedsFFmpeg = computed(() => streamNeedsFFmpeg(activeStream.value))
-// 下载按钮禁用：ffmpeg 不可用 且 当前流需要 ffmpeg；明文片缺 ffmpeg 仍可透传下载
-const downloadDisabled = computed(() => !ffmpegOk.value && currentNeedsFFmpeg.value)
+// 可走 vmp4 后端写盘下载的流（不依赖服务端 ffmpeg）
+const canDownloadVMP4 = computed(() => !!activeStream.value?.vmp4_url)
+// 下载按钮禁用：vmp4 流不看 ffmpeg；旧链路流在 ffmpeg 不可用且需要时禁用
+const downloadDisabled = computed(() => !canDownloadVMP4.value && !ffmpegOk.value && currentNeedsFFmpeg.value)
+
+const downloading = ref(false)
+const toastText = ref('')
+let toastTimer: ReturnType<typeof setTimeout> | null = null
+
+function showToast(text: string, ms = 2000) {
+  toastText.value = text
+  if (toastTimer) clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => {
+    toastText.value = ''
+    toastTimer = null
+  }, ms)
+}
+
+async function doDownload() {
+  const s = activeStream.value
+  if (!s || !series.value || !currentEpisode.value || downloading.value) return
+  downloading.value = true
+  try {
+    const res = await api.downloadVMP4(s.token, {
+      title: series.value.title,
+      seriesId: series.value.id,
+      ep: String(currentEpisode.value.number),
+      episode: currentEpisode.value.id,
+    })
+    showToast(res.path ? `已保存：${res.path}` : '下载完成')
+  } catch (e) {
+    showToast(e instanceof Error ? e.message : '下载失败')
+  } finally {
+    downloading.value = false
+  }
+}
 
 let lastSavedAt = 0
 
@@ -396,6 +430,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  if (toastTimer) clearTimeout(toastTimer)
   if (series.value && currentEpisode.value) {
     const pos = Math.floor(playerRef.value?.getCurrentTime() || 0)
     libraryStore.recordWatch({
@@ -524,8 +559,18 @@ onBeforeUnmount(() => {
                 <option value="direct">前端直连</option>
               </select>
 
+              <button
+                v-if="canDownloadVMP4"
+                class="btn btn-sm ctrl-btn"
+                :disabled="downloading"
+                title="下载当前分集（后端解密后保存到本机 Downloads）"
+                @click="doDownload"
+              >
+                <Download :size="14" />
+                {{ downloading ? '下载中…' : '下载' }}
+              </button>
               <a
-                v-if="downloadHref && !downloadDisabled"
+                v-else-if="downloadHref && !downloadDisabled"
                 :href="downloadHref"
                 class="btn btn-sm ctrl-btn"
                 title="下载当前分集（已自动解密为明文 MP4）"
@@ -671,6 +716,8 @@ onBeforeUnmount(() => {
         </div>
       </section>
     </template>
+
+    <div v-if="toastText" class="toast-pill">{{ toastText }}</div>
   </div>
 </template>
 
@@ -742,6 +789,26 @@ onBeforeUnmount(() => {
 .ctrl-icon-btn {
   width: 32px;
   padding: 0;
+}
+
+.toast-pill {
+  position: fixed;
+  bottom: 48px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: rgba(12, 13, 16, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 500;
+  z-index: 100;
+  pointer-events: none;
+  max-width: 80vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ctrl-select {

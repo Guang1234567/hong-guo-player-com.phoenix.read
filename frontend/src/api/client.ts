@@ -409,6 +409,21 @@ export const api = {
     const q = qs.length ? `?${qs.join('&')}` : '';
     return request<PlaybackInfo>(`/api/episodes/${encodeURIComponent(episodeId)}/play${q}`);
   },
+
+  // vmp4 后端写盘下载：整集解密后落到本机 Downloads 目录，返回保存路径。
+  // 与 <video> 媒体源一样走裸 TCP 基址，绕开 Windows scheme 桥接（长阻塞请求不会被其缓冲/挂起）。
+  downloadVMP4: (
+    token: string,
+    meta: { title: string; seriesId: string; ep: string; episode: string },
+  ) =>
+    request<{ ok: boolean; path: string }>(
+      toMediaUrl(`/api/vmp4/download/${encodeURIComponent(token)}${qs({
+        title: meta.title,
+        series_id: meta.seriesId,
+        ep: meta.ep,
+        episode: meta.episode,
+      })}`),
+    ),
 }
 
 export function formatCount(n?: number): string {

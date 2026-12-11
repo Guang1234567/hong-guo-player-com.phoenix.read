@@ -123,12 +123,17 @@ func newApp() (*app, error) {
 		return nil, err
 	}
 
+	// 裸 TCP 媒体基址：生产窗口内 <video> 走 Wails 自定义 scheme 桥接会挂起，
+	// 下发裸 127.0.0.1 端口让前端把媒体源直连本地 HTTP 服务；关闭浏览器访问服务时留空。
+	mediaBase := mediaBaseFromAddr(envOr("HGPP_WEB_ADDR", "0.0.0.0:7788"))
+
 	apiSrv, err := api.NewServer(api.Config{
 		ProfilePath:  filepath.Join(dirs.Data, "anonymous.json"),
 		SettingsPath: filepath.Join(dirs.Data, "settings.json"),
 		SignerURL:    envOr("HGPP_SIGNER_URL", ""),
 		SignerToken:  envOr("HGPP_SIGNER_TOKEN", ""),
 		DeviceResets: int(envInt64("HGPP_DEVICE_RESETS", 3)),
+		MediaBase:    mediaBase,
 		Media:        mediaSvc,
 		Logger:       logger,
 	})
@@ -188,18 +193,37 @@ func serveHTTP(addr string, handler http.Handler) {
 	}
 }
 
-// withLogging 记录 /api 请求的访问日志，不改动响应体。
+// withLogging 记录 /api 请求的访问日志，不改动响应体。媒体请求附带请求 Range 与响应
+// Content-Range / Content-Length / 缓存来源（X-VMP4-Cache）便于排查按需解密链路。
 func withLogging(next http.Handler, logger *log.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		next.ServeHTTP(w, r)
-		if strings.HasPrefix(r.URL.Path, "/api/") {
-			reqURL := r.URL.Path
-			if r.URL.RawQuery != "" {
-				reqURL += "?" + r.URL.RawQuery
-			}
-			logger.Printf("%s %s -> %s", r.Method, reqURL, time.Since(start).Round(time.Millisecond))
+		if !strings.HasPrefix(r.URL.Path, "/api/") {
+			return
 		}
+		reqURL := r.URL.Path
+		if r.URL.RawQuery != "" {
+			reqURL += "?" + r.URL.RawQuery
+		}
+		fields := make([]string, 0, 4)
+		if rg := strings.TrimSpace(r.Header.Get("Range")); rg != "" {
+			fields = append(fields, "Range: "+rg)
+		}
+		if cr := w.Header().Get("Content-Range"); cr != "" {
+			fields = append(fields, "Content-Range: "+cr)
+		}
+		if cl := w.Header().Get("Content-Length"); cl != "" {
+			fields = append(fields, "Content-Length: "+cl)
+		}
+		if xc := w.Header().Get("X-VMP4-Cache"); xc != "" {
+			fields = append(fields, "X-VMP4-Cache: "+xc)
+		}
+		line := r.Method + " " + reqURL + " -> " + time.Since(start).Round(time.Millisecond).String()
+		if len(fields) > 0 {
+			line += " [" + strings.Join(fields, "] [") + "]"
+		}
+		logger.Println(line)
 	})
 }
 
@@ -223,6 +247,27 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// mediaBaseFromAddr 把监听地址转成裸回环媒体基址 http://127.0.0.1:<port>。
+// addr 为 "-"（关闭浏览器访问服务）或无法解析时返回空串，前端回退相对路径。
+func mediaBaseFromAddr(addr string) string {
+	addr = strings.TrimSpace(addr)
+	if addr == "" || addr == "-" {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		host, port = "", addr
+	}
+	if port == "" {
+		port = "7788"
+	}
+	switch host {
+	case "", "0.0.0.0", "::", "[::]":
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port)
 }
 
 func envInt64(key string, fallback int64) int64 {

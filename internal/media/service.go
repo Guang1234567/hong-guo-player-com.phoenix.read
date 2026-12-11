@@ -818,10 +818,13 @@ func clusterMisses(missing []vmp4Miss, gap uint64) [][]vmp4Miss {
 // 回填缓存，把冷启动时的 N 次串行上游往返压缩为少量簇请求。
 func (s *Service) vmp4SamplesPlain(ctx context.Context, entry *streamEntry, vs []VirtualSample) ([][]byte, error) {
 	plain := make([][]byte, len(vs))
+	stat := vmp4SourceStatFromCtx(ctx)
 	var missing []vmp4Miss
 	for i := range vs {
-		if d, ok := s.vmp4.Peek(entry.seriesID, entry.episodeID, vs[i].Track, vs[i].SampleIdx); ok {
+		d, src, ok := s.vmp4.peekSource(entry.seriesID, entry.episodeID, vs[i].Track, vs[i].SampleIdx)
+		if ok {
 			plain[i] = d
+			stat.add(src)
 		} else {
 			missing = append(missing, vmp4Miss{i, vs[i]})
 		}
@@ -887,6 +890,7 @@ func (s *Service) vmp4SamplesPlain(ctx context.Context, entry *streamEntry, vs [
 				s.vmp4.Put(entry.seriesID, entry.episodeID, m.vs.Track, m.vs.SampleIdx, sample)
 				mu.Lock()
 				plain[m.i] = sample
+				stat.add(srcCDN)
 				mu.Unlock()
 			}
 		}(cl)
@@ -907,6 +911,7 @@ func (s *Service) fetchSourceRange(ctx context.Context, entry *streamEntry, star
 		urls = append(urls, entry.backupURL)
 	}
 	var lastErr error
+	fetchStart := time.Now()
 	for _, target := range urls {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 		if err != nil {
@@ -947,8 +952,10 @@ func (s *Service) fetchSourceRange(ctx context.Context, entry *streamEntry, star
 			lastErr = errors.New("CDN ignored Range request (200 without Content-Range)")
 			continue
 		}
+		//s.logger.Printf("upstream range %d-%d -> HTTP %d, %dB, %s", start, end, res.StatusCode, len(body), time.Since(fetchStart).Round(time.Millisecond))
 		return body, actualStart, nil
 	}
+	s.logger.Printf("upstream range %d-%d FAILED: %v (%s)", start, end, lastErr, time.Since(fetchStart).Round(time.Millisecond))
 	return nil, 0, lastErr
 }
 
@@ -1146,6 +1153,7 @@ func (s *Service) ServeMSEFrag(w http.ResponseWriter, r *http.Request, token str
 // ServeVMP4 方案 B：对外伪装成完整明文渐进 MP4，按浏览器字节 Range 按需回源解密样本。
 // 不建 MSE，原生 <video>.src 直喂即可解码并支持原生拖动进度条。
 func (s *Service) ServeVMP4(w http.ResponseWriter, r *http.Request, token string) {
+	dbgStart := time.Now()
 	entry, ok := s.lookupEntry(token)
 	if !ok || time.Now().After(entry.expiresAt) {
 		http.Error(w, "stream token expired or not found", http.StatusNotFound)
@@ -1160,12 +1168,14 @@ func (s *Service) ServeVMP4(w http.ResponseWriter, r *http.Request, token string
 		http.Error(w, "separate audio track unsupported in vmp4", http.StatusNotImplemented)
 		return
 	}
+	s.logger.Printf("vmp4 req episode=%s range=%s", entry.episodeID, r.Header.Get("Range"))
 
 	se, err := s.vmp4Session(r.Context(), entry)
 	if err != nil {
 		http.Error(w, "moov unavailable", http.StatusNotFound)
 		return
 	}
+	s.logger.Printf("vmp4 session ready episode=%s %s", entry.episodeID, time.Since(dbgStart).Round(time.Millisecond))
 	total := se.TotalBytes()
 	if total == 0 {
 		http.Error(w, "empty media", http.StatusNotFound)
@@ -1179,22 +1189,42 @@ func (s *Service) ServeVMP4(w http.ResponseWriter, r *http.Request, token string
 		return
 	}
 
+	// 本次请求的样本来源计数，经 ctx 传到批量取明文链路；响应头与访问日志据此打印命中层级。
+	ctx, stat := WithVmp4SourceStat(r.Context())
+
 	w.Header().Set("Content-Type", "video/mp4")
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Cache-Control", "private, max-age=1800")
 
 	// 无 Range：整集流式分块回吐，写一批刷新一批，不在内存拼装整集明文。
+	// 来源在回吐过程中才产生，响应头已先行发出，这里标记 stream；来源计数见后端日志。
 	if !rng.valid {
+		w.Header().Set("X-VMP4-Cache", "stream")
 		w.Header().Set("Content-Length", strconv.FormatInt(int64(total), 10))
 		w.WriteHeader(http.StatusOK)
-		if err := se.writeFull(r.Context(), w, s); err != nil {
-			s.logger.Printf("vmp4 full stream failed (episode=%s): %v", entry.episodeID, err)
+		s.logger.Printf("vmp4 response header sent 200 episode=%s %s", entry.episodeID, time.Since(dbgStart).Round(time.Millisecond))
+		if err := se.writeFull(ctx, w, s); err != nil {
+			s.logger.Printf("vmp4 response full stream failed (episode=%s): %v", entry.episodeID, err)
 		}
 		return
 	}
 
-	// 有 Range：只取请求区间，量小，内存切片后一次性回写。
-	body, err := se.readRange(r.Context(), s, rng.lo, rng.hi)
+	// 开放区间（bytes=L-）：流式分批回吐，出一批刷新一批，不等整集取齐，首帧只依赖
+	// 头部一批样本。来源在回吐过程中才产生，响应头先行发出，标记 stream。
+	if rng.open {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", rng.lo, total-1, total))
+		w.Header().Set("Content-Length", strconv.FormatInt(int64(total-rng.lo), 10))
+		w.Header().Set("X-VMP4-Cache", "stream")
+		w.WriteHeader(http.StatusPartialContent)
+		s.logger.Printf("vmp4 header sent 206 episode=%s %s", entry.episodeID, time.Since(dbgStart).Round(time.Millisecond))
+		if err := se.streamRange(ctx, w, s, rng.lo, total-1); err != nil {
+			s.logger.Printf("vmp4 stream failed (episode=%s): %v", entry.episodeID, err)
+		}
+		return
+	}
+
+	// 闭合区间：只取请求区间，量小，内存切片后一次性回写。先取完样本计数，再写来源头。
+	body, err := se.readRange(ctx, s, rng.lo, rng.hi)
 	if err != nil {
 		if errors.Is(err, ErrRangeUnsatisfiable) {
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", total))
@@ -1207,6 +1237,7 @@ func (s *Service) ServeVMP4(w http.ResponseWriter, r *http.Request, token string
 	}
 	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", rng.lo, rng.hi, total))
 	w.Header().Set("Content-Length", strconv.FormatInt(int64(len(body)), 10))
+	w.Header().Set("X-VMP4-Cache", stat.String())
 	w.WriteHeader(http.StatusPartialContent)
 	_, _ = w.Write(body)
 }

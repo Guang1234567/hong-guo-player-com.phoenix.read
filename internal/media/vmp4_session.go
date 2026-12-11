@@ -71,12 +71,14 @@ func (s *Service) pruneVmp4Sessions() {
 }
 
 func (s *Service) buildVmp4Session(ctx context.Context, entry *streamEntry) (*vmp4Session, error) {
+	buildStart := time.Now()
 	m, err := s.loadParsedMoov(ctx, entry)
 	if err != nil {
 		return nil, err
 	}
 	layout := BuildVirtualLayout(m)
 	moov := BuildProgressiveMoov(m, layout)
+	s.logger.Printf("vmp4 session build episode=%s samples=%d moov=%dB %s", entry.episodeID, len(layout.Samples), len(moov), time.Since(buildStart).Round(time.Millisecond))
 	return &vmp4Session{
 		entry:   entry,
 		m:       m,
@@ -105,6 +107,10 @@ func (se *vmp4Session) writeFull(ctx context.Context, w http.ResponseWriter, svc
 		}
 	}
 	fl, _ := w.(http.Flusher)
+	// 静态段先刷出，让浏览器尽快拿到 moov 解析 metadata，不等首批样本。
+	if fl != nil {
+		fl.Flush()
+	}
 
 	samples := se.layout.Samples
 	for start := 0; start < len(samples); start += vmp4FullBatchSamples {

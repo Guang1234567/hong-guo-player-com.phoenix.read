@@ -3,6 +3,7 @@ package media
 import (
 	"bytes"
 	"context"
+	"net/http/httptest"
 	"testing"
 )
 
@@ -12,18 +13,19 @@ func TestZZParseByteRange(t *testing.T) {
 		header     string
 		valid      bool
 		bad        bool
+		open       bool
 		lo, hi     uint64
 	}{
-		{"", false, false, 0, total - 1},          // 全量
-		{"bytes=0-", true, false, 0, total - 1},  // 开区间
-		{"bytes=100-199", true, false, 100, 199},  // 闭区间
-		{"bytes=500-", true, false, 500, 999},   // 开区间到末尾
-		{"bytes=-200", true, false, 800, 999},     // 后缀
-		{"bytes=900-1200", true, false, 900, 999}, // 右端越界截断
-		{"bytes=1000-", false, true, 0, 0},       // 起始越界
-		{"bytes=200-100", false, true, 0, 0},     // 反向区间
-		{"bytes=abc-10", false, true, 0, 0},      // 非法数字
-		{"items=0-10", false, true, 0, 0},       // 非 bytes 单位
+		{"", false, false, false, 0, total - 1},           // 全量
+		{"bytes=0-", true, false, true, 0, total - 1},    // 开区间
+		{"bytes=100-199", true, false, false, 100, 199},  // 闭区间
+		{"bytes=500-", true, false, true, 500, 999},       // 开区间到末尾
+		{"bytes=-200", true, false, false, 800, 999},     // 后缀
+		{"bytes=900-1200", true, false, false, 900, 999}, // 右端越界截断
+		{"bytes=1000-", false, true, false, 0, 0},        // 起始越界
+		{"bytes=200-100", false, true, false, 0, 0},     // 反向区间
+		{"bytes=abc-10", false, true, false, 0, 0},      // 非法数字
+		{"items=0-10", false, true, false, 0, 0},         // 非 bytes 单位
 	}
 	for _, c := range cases {
 		r := parseByteRange(c.header, total)
@@ -36,6 +38,9 @@ func TestZZParseByteRange(t *testing.T) {
 		}
 		if r.valid != c.valid || r.lo != c.lo || r.hi != c.hi {
 			t.Errorf("%q: got [%d,%d] valid=%v want [%d,%d] valid=%v", c.header, r.lo, r.hi, r.valid, c.lo, c.hi, c.valid)
+		}
+		if r.open != c.open {
+			t.Errorf("%q: open=%v want %v", c.header, r.open, c.open)
 		}
 	}
 }
@@ -161,5 +166,45 @@ func TestZZVmp4RangePayload(t *testing.T) {
 			t.Fatalf("sample %d payload segment mismatch", i)
 		}
 		_ = cursor
+	}
+}
+
+// streamRange 与 readRange 对同一区间回吐的明文字节必须一致（开放区间只改分批 flush，不改裁剪规则）。
+func TestZZVmp4StreamRangeMatchesRead(t *testing.T) {
+	s, se := zzBuildTestSession(t)
+	ctx := context.Background()
+	entry := se.entry
+	for i := range se.layout.Samples {
+		vs := &se.layout.Samples[i]
+		data := bytes.Repeat([]byte{byte(vs.SampleIdx + 1)}, int(vs.Size))
+		s.vmp4.memPut(s.vmp4.memKey(entry.seriesID, entry.episodeID, vs.Track, vs.SampleIdx), data)
+	}
+
+	total := se.TotalBytes()
+	body, err := se.readRange(ctx, s, 0, total-1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	if err := se.streamRange(ctx, rec, s, 0, total-1); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), body) {
+		t.Fatalf("streamRange body len=%d, readRange len=%d, mismatch", rec.Body.Len(), len(body))
+	}
+
+	// 中段开放起点裁剪。
+	lo := uint64(se.PayloadBase() + 12)
+	bodyMid, err := se.readRange(ctx, s, lo, total-1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recMid := httptest.NewRecorder()
+	if err := se.streamRange(ctx, recMid, s, lo, total-1); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(recMid.Body.Bytes(), bodyMid) {
+		t.Fatalf("mid streamRange mismatch: got %d want %d", recMid.Body.Len(), len(bodyMid))
 	}
 }

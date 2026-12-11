@@ -172,15 +172,21 @@ func (c *vmp4Cache) diskPut(path string, data []byte) error {
 // Peek 只读查询样本明文：内存 → 磁盘；命中则回填内存。不回源、不 singleflight。
 // 供批量回源路径先区分命中 / 未命中样本。
 func (c *vmp4Cache) Peek(series, episode, track string, idx int) ([]byte, bool) {
+	data, _, ok := c.peekSource(series, episode, track, idx)
+	return data, ok
+}
+
+// peekSource 同 Peek，但额外返回命中来源层级（内存 / 磁盘 / 未命中），用于来源统计。
+func (c *vmp4Cache) peekSource(series, episode, track string, idx int) ([]byte, cacheSource, bool) {
 	key := c.memKey(series, episode, track, idx)
 	if data, ok := c.memGet(key); ok {
-		return data, true
+		return data, srcMem, true
 	}
 	if data, ok := c.diskGet(c.diskPath(series, episode, track, idx)); ok {
 		c.memPut(key, data)
-		return data, true
+		return data, srcDisk, true
 	}
-	return nil, false
+	return nil, srcMiss, false
 }
 
 // Put 直接写入样本明文（内存 LRU + 磁盘落盘）；落盘失败不阻断，内存仍保留。

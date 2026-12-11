@@ -30,6 +30,7 @@ type Server struct {
 	signerURL    string
 	signerToken  string
 	deviceResets int
+	mediaBase    string
 
 	media  *media.Service
 	cache  *ttlCache
@@ -43,8 +44,12 @@ type Config struct {
 	SignerURL    string
 	SignerToken  string
 	DeviceResets int
-	Media        *media.Service
-	Logger       *log.Logger
+	// MediaBase 是裸 TCP 媒体基址（如 http://127.0.0.1:7788），用于生产 scheme 下
+	// 把 <video> 媒体源绕开 Wails 自定义 scheme 桥接；为空表示浏览器访问服务已关闭，
+	// 前端回退相对路径。
+	MediaBase string
+	Media     *media.Service
+	Logger    *log.Logger
 }
 
 type persistedSettings struct {
@@ -68,6 +73,7 @@ func NewServer(cfg Config) (*Server, error) {
 		signerURL:    strings.TrimSpace(cfg.SignerURL),
 		signerToken:  strings.TrimSpace(cfg.SignerToken),
 		deviceResets: resets,
+		mediaBase:    strings.TrimSpace(cfg.MediaBase),
 		media:        cfg.Media,
 		cache:        newTTLCache(512),
 		logger:       logger,
@@ -163,11 +169,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":               true,
 		"ffmpeg_available": s.media.FFmpegAvailable(),
-		"signer_mode":      signerMode(signerURL),
-		"signer_url":       signerURL,
+		"signer_mode":     signerMode(signerURL),
+		"signer_url":      signerURL,
 		"has_signer_token": hasToken,
-		"cache_files":      files,
-		"cache_bytes":      bytesCount,
+		"cache_files":     files,
+		"cache_bytes":     bytesCount,
+		"media_base":      s.mediaBase,
 	})
 }
 

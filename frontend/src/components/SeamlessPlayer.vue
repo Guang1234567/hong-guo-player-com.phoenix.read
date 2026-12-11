@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import type { Episode, StreamOption, Danmaku } from '@/api/client'
-import { formatDuration } from '@/api/client'
+import { formatDuration, toMediaUrl } from '@/api/client'
 import { prefsStore } from '@/stores/prefs'
 import { runtimeStore } from '@/stores/runtime'
 import { createPlayer } from '@/media/playerFactory'
@@ -326,7 +326,7 @@ async function loadIntoSlot(
       el.removeEventListener('loadedmetadata', onMeta)
       if (resume > 0 && Number.isFinite(el.duration)) el.currentTime = resume
     })
-    el.src = stream.vmp4_url
+    el.src = toMediaUrl(stream.vmp4_url)
     el.load()
     slotSrc.value[slot] = `vmp4://${stream.token}`
     slotMode[slot] = null
@@ -385,8 +385,9 @@ async function loadIntoSlot(
   }
 
   // Fallback path: Server streaming proxy (/api/stream/{token})，原生 <video>.src 直喂
-  const playUrl = startSec > 2 ? buildSeekURL(stream.play_url, startSec) : stream.play_url
-  slotSrc.value[slot] = playUrl
+  const rawUrl = startSec > 2 ? buildSeekURL(stream.play_url, startSec) : stream.play_url
+  const playUrl = toMediaUrl(rawUrl)
+  slotSrc.value[slot] = rawUrl
   if (slot === activeSlot.value) {
     streamOffsetSec.value = startSec > 2 ? startSec : 0
     currentTime.value = startSec > 2 ? startSec : 0
@@ -681,8 +682,9 @@ function loadProxyFallback(slot: 0 | 1, stream: StreamOption, startSec: number) 
   const el = videoRefs.value[slot]
   if (!el) return
   destroyPlayer(slot)
-  const playUrl = startSec > 2 ? buildSeekURL(stream.play_url, startSec) : stream.play_url
-  slotSrc.value[slot] = playUrl
+  const rawUrl = startSec > 2 ? buildSeekURL(stream.play_url, startSec) : stream.play_url
+  const playUrl = toMediaUrl(rawUrl)
+  slotSrc.value[slot] = rawUrl
   if (slot === activeSlot.value) {
     streamOffsetSec.value = startSec > 2 ? startSec : 0
     currentTime.value = startSec > 2 ? startSec : 0
@@ -986,8 +988,9 @@ function seekTo(targetSec: number) {
   currentTime.value = clamped
   bufferedEnd.value = clamped
   isBuffering.value = true
-  const nextUrl = clamped > 0.5 ? buildSeekURL(stream.play_url, clamped) : stream.play_url
-  slotSrc.value[activeSlot.value] = nextUrl
+  const nextRaw = clamped > 0.5 ? buildSeekURL(stream.play_url, clamped) : stream.play_url
+  const nextUrl = toMediaUrl(nextRaw)
+  slotSrc.value[activeSlot.value] = nextRaw
   el.src = nextUrl
   el.load()
   if (!wasPaused) {

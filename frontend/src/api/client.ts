@@ -277,6 +277,7 @@ export interface ServerStatus {
   has_signer_token?: boolean
   cache_files: number
   cache_bytes: number
+  media_base?: string
 }
 
 export class ApiError extends Error {
@@ -317,6 +318,23 @@ function qs(params: Record<string, string | number | undefined | null>): string 
   }
   const s = sp.toString()
   return s ? `?${s}` : ''
+}
+
+// 裸 TCP 媒体基址（后端下发，如 http://127.0.0.1:7788）。生产 Wails 窗口内
+// <video> 走自定义 scheme 桥接会挂起，故把媒体源改指到这个本地裸地址；为空则回退相对路径。
+let mediaBase = ''
+
+export function setMediaBase(base?: string) {
+  mediaBase = (base || '').replace(/\/+$/, '')
+}
+
+// toMediaUrl 把后端给的相对媒体路径拼成可直接喂给 <video>.src 的地址。
+// 仅在嵌入窗口（wails.localhost scheme）下加裸 TCP 前缀；dev / 系统浏览器保持相对路径。
+export function toMediaUrl(path?: string): string {
+  if (!path) return path || ''
+  if (/^https?:\/\//i.test(path)) return path
+  if (location.hostname === 'wails.localhost' && mediaBase) return mediaBase + path
+  return path
 }
 
 export const api = {

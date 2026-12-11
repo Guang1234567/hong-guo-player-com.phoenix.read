@@ -41,16 +41,18 @@ dev_mode:
       - node_modules
       - frontend
       - bin
-      - ".*"
+      - .task
+      - .vscode
+      - releases
     file:
       - .DS_Store
       - .gitignore
       - .gitkeep
       - "*_test.go"
     watched_extension:
-      - "*.go"
+      #- "*.go"
       - "*.js" # Watch for changes to JS/TS files included using the //wails:include directive.
-      - "*.ts" # The frontend directory will be excluded entirely by the setting above.
+      #- "*.ts" # The frontend directory will be excluded entirely by the setting above.
     git_ignore: true
   executes:
     - cmd: wails3 build DEV=true

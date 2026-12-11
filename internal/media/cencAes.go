@@ -5,6 +5,8 @@ import (
 	"crypto/cipher"
 	"encoding/hex"
 	"errors"
+
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/mp4box"
 )
 
 // cencDecryptor 后端 CENC-AES-128-CTR 解密器，对齐前端 aesCtr.ts：
@@ -34,6 +36,11 @@ func counter16(iv []byte) []byte {
 	counter := make([]byte, 16)
 	copy(counter, iv)
 	return counter
+}
+
+// Decrypt 实现 vmp4.Decryptor 接口，委托内部 decrypt。
+func (d *cencDecryptor) Decrypt(sample []byte, iv []byte, subs []mp4box.SubsampleRange) ([]byte, error) {
+	return d.decrypt(sample, iv, subs)
 }
 
 // decrypt 解密单个样本；iv 为空时原样返回。subsamples 为 nil/空表示整样本加密。

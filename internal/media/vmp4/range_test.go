@@ -1,10 +1,12 @@
-package media
+package vmp4
 
 import (
 	"bytes"
 	"context"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/mp4box"
 )
 
 func TestZZParseByteRange(t *testing.T) {
@@ -45,54 +47,50 @@ func TestZZParseByteRange(t *testing.T) {
 	}
 }
 
-func zzBuildTestSession(t *testing.T) (*Service, *vmp4Session) {
-	vid := &ParsedTrack{
+func zzBuildTestSession(t *testing.T) (*Manager, *vmp4Session) {
+	vid := &mp4box.ParsedTrack{
 		ID: 1, Type: "video", Timescale: 30000,
 		TkhdBox: dummyBox("tkhd"), MdhdBox: dummyBox("mdhd"), HdlrBox: dummyBox("hdlr"),
 		MediaHeaderBox: dummyBox("vmhd"), CleanStsdBox: dummyBox("stsd"),
-		Samples: []Mp4Sample{
+		Samples: []mp4box.Mp4Sample{
 			{Index: 0, Offset: 100, Size: 50, Duration: 33, IsSync: true},
 			{Index: 1, Offset: 200, Size: 40, Duration: 33},
 			{Index: 2, Offset: 300, Size: 60, Duration: 33},
 		},
 	}
-	aud := &ParsedTrack{
+	aud := &mp4box.ParsedTrack{
 		ID: 2, Type: "audio", Timescale: 48000,
 		TkhdBox: dummyBox("tkhd"), MdhdBox: dummyBox("mdhd"), HdlrBox: dummyBox("hdlr"),
 		MediaHeaderBox: dummyBox("smhd"), CleanStsdBox: dummyBox("stsd"),
-		Samples: []Mp4Sample{
+		Samples: []mp4box.Mp4Sample{
 			{Index: 0, Offset: 150, Size: 10, Duration: 1024},
 			{Index: 1, Offset: 250, Size: 10, Duration: 1024},
 		},
 	}
-	m := &ParsedMp4{MvhdTimescale: 30000, VideoTrack: vid, AudioTrack: aud}
+	m := &mp4box.ParsedMp4{MvhdTimescale: 30000, VideoTrack: vid, AudioTrack: aud}
 	m.MvhdBox = dummyBox("mvhd")
 
 	layout := BuildVirtualLayout(m)
 	moov := BuildProgressiveMoov(m, layout)
-	s, err := NewService(Config{CacheDir: t.TempDir(), MaxCacheMB: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	entry := &streamEntry{seriesID: "s", episodeID: "e"}
+	mgr := NewManager(&fakeBackend{}, t.TempDir(), 1<<20)
 	se := &vmp4Session{
-		entry:   entry,
-		m:       m,
+		source:  Source{SeriesID: "s", EpisodeID: "e"},
+		parsed:  m,
 		layout:  layout,
 		ftyp:    buildFtyp(),
 		moov:    moov,
 		mdatHdr: buildMdatHeader(layout.MdatBytes),
 	}
-	return s, se
+	return mgr, se
 }
 
 func TestZZVmp4RangeStaticSegments(t *testing.T) {
-	s, se := zzBuildTestSession(t)
+	mgr, se := zzBuildTestSession(t)
 	ctx := context.Background()
 	moovEnd := se.MoovEnd()
 
 	// 整段 ftyp。
-	body, err := se.readRange(ctx, s, 0, uint64(len(se.ftyp))-1)
+	body, err := se.readRange(ctx, mgr, 0, uint64(len(se.ftyp))-1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,45 +99,45 @@ func TestZZVmp4RangeStaticSegments(t *testing.T) {
 	}
 
 	// ftyp 局部切片。
-	body, _ = se.readRange(ctx, s, 5, 10)
+	body, _ = se.readRange(ctx, mgr, 5, 10)
 	if !bytes.Equal(body, se.ftyp[5:11]) {
 		t.Fatal("ftyp partial mismatch")
 	}
 
 	// 整段 moov。
-	body, _ = se.readRange(ctx, s, uint64(len(se.ftyp)), moovEnd-1)
+	body, _ = se.readRange(ctx, mgr, uint64(len(se.ftyp)), moovEnd-1)
 	if !bytes.Equal(body, se.moov) {
 		t.Fatal("moov range mismatch")
 	}
 
 	// mdat 盒头。
-	body, _ = se.readRange(ctx, s, moovEnd, moovEnd+7)
+	body, _ = se.readRange(ctx, mgr, moovEnd, moovEnd+7)
 	if !bytes.Equal(body, se.mdatHdr) {
 		t.Fatal("mdat header mismatch")
 	}
 
 	// 越界起始 → 416。
-	if _, err := se.readRange(ctx, s, se.TotalBytes(), se.TotalBytes()); err != ErrRangeUnsatisfiable {
+	if _, err := se.readRange(ctx, mgr, se.TotalBytes(), se.TotalBytes()); err != ErrRangeUnsatisfiable {
 		t.Fatalf("want unsatisfiable, got %v", err)
 	}
 }
 
 func TestZZVmp4RangePayload(t *testing.T) {
-	s, se := zzBuildTestSession(t)
+	mgr, se := zzBuildTestSession(t)
 	ctx := context.Background()
-	entry := se.entry
+	src := se.source
 
 	// 预置每个样本明文到内存缓存，避免回源；明文按样本可识别填充。
 	for i := range se.layout.Samples {
 		vs := &se.layout.Samples[i]
 		data := bytes.Repeat([]byte{byte(vs.SampleIdx + 1)}, int(vs.Size))
-		s.vmp4.memPut(s.vmp4.memKey(entry.seriesID, entry.episodeID, vs.Track, vs.SampleIdx), data)
+		mgr.cache.memPut(mgr.cache.memKey(src.SeriesID, src.EpisodeID, vs.Track, vs.SampleIdx), data)
 	}
 
 	payBase := se.PayloadBase()
 	// 取 payload 前 30 字节，应落在前 1~2 个样本内。
 	wantLen := uint64(30)
-	body, err := se.readRange(ctx, s, payBase, payBase+wantLen-1)
+	body, err := se.readRange(ctx, mgr, payBase, payBase+wantLen-1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +146,6 @@ func TestZZVmp4RangePayload(t *testing.T) {
 	}
 
 	// 逐样本核对裁剪内容与预置明文一致。
-	cursor := payBase
 	for i := range se.layout.Samples {
 		vs := &se.layout.Samples[i]
 		if vs.VirtOffset >= payBase+wantLen {
@@ -165,29 +162,28 @@ func TestZZVmp4RangePayload(t *testing.T) {
 		if !bytes.Equal(seg, want) {
 			t.Fatalf("sample %d payload segment mismatch", i)
 		}
-		_ = cursor
 	}
 }
 
 // streamRange 与 readRange 对同一区间回吐的明文字节必须一致（开放区间只改分批 flush，不改裁剪规则）。
 func TestZZVmp4StreamRangeMatchesRead(t *testing.T) {
-	s, se := zzBuildTestSession(t)
+	mgr, se := zzBuildTestSession(t)
 	ctx := context.Background()
-	entry := se.entry
+	src := se.source
 	for i := range se.layout.Samples {
 		vs := &se.layout.Samples[i]
 		data := bytes.Repeat([]byte{byte(vs.SampleIdx + 1)}, int(vs.Size))
-		s.vmp4.memPut(s.vmp4.memKey(entry.seriesID, entry.episodeID, vs.Track, vs.SampleIdx), data)
+		mgr.cache.memPut(mgr.cache.memKey(src.SeriesID, src.EpisodeID, vs.Track, vs.SampleIdx), data)
 	}
 
 	total := se.TotalBytes()
-	body, err := se.readRange(ctx, s, 0, total-1)
+	body, err := se.readRange(ctx, mgr, 0, total-1)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	rec := httptest.NewRecorder()
-	if err := se.streamRange(ctx, rec, s, 0, total-1); err != nil {
+	if err := se.streamRange(ctx, rec, mgr, 0, total-1); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(rec.Body.Bytes(), body) {
@@ -196,12 +192,12 @@ func TestZZVmp4StreamRangeMatchesRead(t *testing.T) {
 
 	// 中段开放起点裁剪。
 	lo := uint64(se.PayloadBase() + 12)
-	bodyMid, err := se.readRange(ctx, s, lo, total-1)
+	bodyMid, err := se.readRange(ctx, mgr, lo, total-1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	recMid := httptest.NewRecorder()
-	if err := se.streamRange(ctx, recMid, s, lo, total-1); err != nil {
+	if err := se.streamRange(ctx, recMid, mgr, lo, total-1); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(recMid.Body.Bytes(), bodyMid) {

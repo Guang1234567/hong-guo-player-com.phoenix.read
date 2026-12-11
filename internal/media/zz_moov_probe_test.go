@@ -5,12 +5,13 @@ import (
 	"context"
 	"encoding/binary"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
 
 	"github.com/Eyevinn/mp4ff/mp4"
+
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vmp4"
 )
 
 // 阶段 0 探针：统计双轨样本数、mdat 物理排列（分轨/交错）、样本字节布局。
@@ -80,7 +81,7 @@ func TestZZMoovProbe(t *testing.T) {
 	}
 
 	// 阶段 1 布局自检：BuildVirtualLayout 序列累加、无重叠、顺序与上游一致。
-	layout := BuildVirtualLayout(m)
+	layout := vmp4.BuildVirtualLayout(m)
 	var layoutBytes uint64
 	overlap := 0
 	for i := range layout.Samples {
@@ -127,8 +128,8 @@ func TestZZMoovProbe(t *testing.T) {
 	}
 
 	// --- 阶段 2：生成明文渐进 moov，用 mp4ff 回解校验 ---
-	moovLayout := BuildVirtualLayout(m)
-	moovBytes := BuildProgressiveMoov(m, moovLayout)
+	moovLayout := vmp4.BuildVirtualLayout(m)
+	moovBytes := vmp4.BuildProgressiveMoov(m, moovLayout)
 	container := append(probeFtyp(), moovBytes...)
 	f2, err := mp4.DecodeFile(bytes.NewReader(container), mp4.WithDecodeMode(mp4.DecModeLazyMdat))
 	if err != nil {
@@ -182,84 +183,6 @@ func TestZZMoovProbe(t *testing.T) {
 		}
 	}
 	t.Logf("stage2 moovLen=%d moovSize=%d totalBytes=%d", len(moovBytes), moovLayout.MoovSize, moovLayout.TotalBytes())
-
-	// --- 阶段 3：样本明文缓存真机链路（回源解密 → 落盘 → 二次命中回读） ---
-	layout3 := BuildVirtualLayout(m)
-	n3 := 2
-	if len(layout3.Samples) < n3 {
-		n3 = len(layout3.Samples)
-	}
-	batch := layout3.Samples[:n3]
-	plain, err := s.vmp4SamplesPlain(context.Background(), entry, batch)
-	if err != nil {
-		t.Fatalf("vmp4SamplesPlain: %v", err)
-	}
-	for i, vs := range batch {
-		if uint32(len(plain[i])) != vs.Size {
-			t.Errorf("sample %d plain size=%d want=%d", i, len(plain[i]), vs.Size)
-		}
-	}
-	// 第二轮：命中缓存，结果长度仍须与样本一致。
-	plain2, err := s.vmp4SamplesPlain(context.Background(), entry, batch)
-	if err != nil {
-		t.Fatalf("cache read: %v", err)
-	}
-	for i, vs := range batch {
-		if uint32(len(plain2[i])) != vs.Size {
-			t.Errorf("cached sample %d size=%d want=%d", i, len(plain2[i]), vs.Size)
-		}
-	}
-	diskRoot := filepath.Join(cacheDir, "transparent_proxy", entry.seriesID, entry.episodeID)
-	diskEntries, _ := os.ReadDir(diskRoot)
-	if len(diskEntries) < n3 {
-		t.Errorf("disk samples=%d want >=%d dir=%s", len(diskEntries), n3, diskRoot)
-	}
-	t.Logf("stage3 diskRoot=%s files=%d", diskRoot, len(diskEntries))
-
-	// --- 阶段 4：虚拟 MP4 字节 Range 分发 ---
-	se, err := s.vmp4Session(context.Background(), entry)
-	if err != nil {
-		t.Fatalf("vmp4 session: %v", err)
-	}
-	total := se.TotalBytes()
-	t.Logf("stage4 total=%d ftyp=%d moov=%d payloadBase=%d", total, len(se.ftyp), len(se.moov), se.PayloadBase())
-
-	// 头部静态段 [0, 1023]：ftyp + moov 前缀，不触样本。
-	head, err := se.readRange(context.Background(), s, 0, 1023)
-	if err != nil {
-		t.Fatalf("head range: %v", err)
-	}
-	wantHead := min(uint64(1024), total)
-	if uint64(len(head)) != wantHead {
-		t.Errorf("head len=%d want %d", len(head), wantHead)
-	}
-	if !bytes.Equal(head[:len(se.ftyp)], se.ftyp) {
-		t.Error("head ftyp prefix mismatch")
-	}
-
-	// payload 中段：触发样本回源解密（首轮），二轮走缓存。
-	pLo := se.PayloadBase() + 1000
-	pHi := min(pLo+499, total-1)
-	mid, err := se.readRange(context.Background(), s, pLo, pHi)
-	if err != nil {
-		t.Fatalf("payload mid range: %v", err)
-	}
-	if uint64(len(mid)) != pHi-pLo+1 {
-		t.Errorf("mid len=%d want %d", len(mid), pHi-pLo+1)
-	}
-	if _, err := se.readRange(context.Background(), s, pLo, pHi); err != nil {
-		t.Fatalf("payload mid cache reread: %v", err)
-	}
-
-	// 尾部 100 字节。
-	tLo := total - 100
-	tail, err := se.readRange(context.Background(), s, tLo, total-1)
-	if err != nil {
-		t.Fatalf("tail range: %v", err)
-	}
-	if uint64(len(tail)) != 100 {
-		t.Errorf("tail len=%d want 100", len(tail))
-	}
 }
 
 // probeFtyp 造一个最小合法 ftyp（28 字节），仅用于让 mp4ff 回解生成 moov。

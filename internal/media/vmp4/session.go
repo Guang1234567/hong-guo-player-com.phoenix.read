@@ -1,4 +1,4 @@
-package media
+package vmp4
 
 import (
 	"bytes"
@@ -6,11 +6,9 @@ import (
 	"net/http"
 	"sync/atomic"
 	"time"
-)
 
-// vmp4SessionTTL 虚拟 MP4 会话（moov + 布局）在内存中保留的最长空闲时间；
-// 超时由 cleanupLoop 淘汰，避免长时间浏览多集后会话无限累积。
-const vmp4SessionTTL = 30 * time.Minute
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/mp4box"
+)
 
 // vmp4FullBatchSamples 全量流式回吐时每批取/写的样本数；写一批刷新一批，
 // 把单批内存压在有限范围，不在内存拼装整集明文。
@@ -26,8 +24,8 @@ const vmp4FullBatchSamples = 32
 //	[moovEnd, moovEnd+8)     mdat 盒头（size + 'mdat'）
 //	[payloadBase, total)     mdat payload，样本按 VirtOffset 升序交错排列
 type vmp4Session struct {
-	entry   *streamEntry
-	m       *ParsedMp4
+	source  Source
+	parsed  *mp4box.ParsedMp4
 	layout  *VirtualLayout
 	ftyp    []byte
 	moov    []byte
@@ -41,54 +39,6 @@ func (se *vmp4Session) touch() {
 	se.lastUsed.Store(time.Now().Unix())
 }
 
-// vmp4Session 取（或构建并缓存）一条流的虚拟 MP4 会话。
-func (s *Service) vmp4Session(ctx context.Context, entry *streamEntry) (*vmp4Session, error) {
-	key := cacheFileKey(entry)
-	if v, ok := s.vmp4Sessions.Load(key); ok {
-		se := v.(*vmp4Session)
-		se.touch()
-		return se, nil
-	}
-	se, err := s.buildVmp4Session(ctx, entry)
-	if err != nil {
-		return nil, err
-	}
-	se.lastUsed.Store(time.Now().Unix())
-	s.vmp4Sessions.Store(key, se)
-	return se, nil
-}
-
-// pruneVmp4Sessions 淘汰空闲超过 TTL 的虚拟 MP4 会话。
-func (s *Service) pruneVmp4Sessions() {
-	cutoff := time.Now().Add(-vmp4SessionTTL).Unix()
-	s.vmp4Sessions.Range(func(k, v any) bool {
-		se := v.(*vmp4Session)
-		if se.lastUsed.Load() < cutoff {
-			s.vmp4Sessions.Delete(k)
-		}
-		return true
-	})
-}
-
-func (s *Service) buildVmp4Session(ctx context.Context, entry *streamEntry) (*vmp4Session, error) {
-	buildStart := time.Now()
-	m, err := s.loadParsedMoov(ctx, entry)
-	if err != nil {
-		return nil, err
-	}
-	layout := BuildVirtualLayout(m)
-	moov := BuildProgressiveMoov(m, layout)
-	s.logger.Printf("vmp4 session build episode=%s samples=%d moov=%dB %s", entry.episodeID, len(layout.Samples), len(moov), time.Since(buildStart).Round(time.Millisecond))
-	return &vmp4Session{
-		entry:   entry,
-		m:       m,
-		layout:  layout,
-		ftyp:    buildFtyp(),
-		moov:    moov,
-		mdatHdr: buildMdatHeader(layout.MdatBytes),
-	}, nil
-}
-
 // TotalBytes 虚拟文件总字节数。
 func (se *vmp4Session) TotalBytes() uint64 { return se.layout.TotalBytes() }
 
@@ -100,7 +50,7 @@ func (se *vmp4Session) PayloadBase() uint64 { return se.layout.MdatPayloadBase()
 
 // writeFull 以流式分块方式回吐整集明文：先写 ftyp/moov/mdat 头静态段，再按批取样本
 // 明文，写一批刷新一批，不在内存拼装整集。返回写入或回源过程中的首个错误。
-func (se *vmp4Session) writeFull(ctx context.Context, w http.ResponseWriter, svc *Service) error {
+func (se *vmp4Session) writeFull(ctx context.Context, w http.ResponseWriter, m *Manager) error {
 	for _, seg := range [][]byte{se.ftyp, se.moov, se.mdatHdr} {
 		if _, err := w.Write(seg); err != nil {
 			return err
@@ -118,7 +68,7 @@ func (se *vmp4Session) writeFull(ctx context.Context, w http.ResponseWriter, svc
 		if end > len(samples) {
 			end = len(samples)
 		}
-		plains, err := svc.vmp4SamplesPlain(ctx, se.entry, samples[start:end])
+		plains, err := m.samplesPlain(ctx, se.source, samples[start:end])
 		if err != nil {
 			return err
 		}
@@ -146,14 +96,14 @@ func buildFtyp() []byte {
 	payload.WriteString("iso5")
 	payload.WriteString("mp41")
 	var b bytes.Buffer
-	mp4WriteBox(&b, "ftyp", payload.Bytes())
+	mp4box.WriteBox(&b, "ftyp", payload.Bytes())
 	return b.Bytes()
 }
 
 // buildMdatHeader 生成 8 字节 mdat 盒头（32 位 size + 'mdat'），payload 为样本明文总长。
 func buildMdatHeader(payloadBytes uint64) []byte {
 	hdr := make([]byte, 8)
-	mp4PutU32(hdr, 0, uint32(8+payloadBytes))
+	mp4box.PutU32(hdr, 0, uint32(8+payloadBytes))
 	copy(hdr[4:8], "mdat")
 	return hdr
 }

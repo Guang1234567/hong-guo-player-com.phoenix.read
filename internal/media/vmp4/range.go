@@ -1,4 +1,4 @@
-package media
+package vmp4
 
 import (
 	"bytes"
@@ -84,7 +84,7 @@ func parseByteRange(header string, total uint64) byteRange {
 
 // readRange 取出虚拟文件 [lo, hi] 闭区间的明文字节。静态段（ftyp/moov/mdat 头）
 // 直接切片；mdat payload 段按样本定位，经缓存层取明文后裁剪拼接。
-func (se *vmp4Session) readRange(ctx context.Context, svc *Service, lo, hi uint64) ([]byte, error) {
+func (se *vmp4Session) readRange(ctx context.Context, m *Manager, lo, hi uint64) ([]byte, error) {
 	total := se.TotalBytes()
 	if lo >= total {
 		return nil, ErrRangeUnsatisfiable
@@ -106,7 +106,7 @@ func (se *vmp4Session) readRange(ctx context.Context, svc *Service, lo, hi uint6
 			for k, i := range idx {
 				vsList[k] = se.layout.Samples[i]
 			}
-			plains, err := svc.vmp4SamplesPlain(ctx, se.entry, vsList)
+			plains, err := m.samplesPlain(ctx, se.source, vsList)
 			if err != nil {
 				return nil, err
 			}
@@ -149,7 +149,7 @@ func writeSeg(w http.ResponseWriter, data []byte, base, rLo, rHi uint64) {
 // streamRange 流式回吐区间 [lo, hi]：静态段直接裁剪写入，样本按批取明文、裁剪后写一批
 // 刷新一批，不在内存拼装整段。用于开放区间（bytes=L-），首帧只依赖头部一批样本，
 // 不必等整集取齐。返回写入或回源过程中的首个错误。
-func (se *vmp4Session) streamRange(ctx context.Context, w http.ResponseWriter, svc *Service, lo, hi uint64) error {
+func (se *vmp4Session) streamRange(ctx context.Context, w http.ResponseWriter, m *Manager, lo, hi uint64) error {
 	total := se.TotalBytes()
 	if hi >= total {
 		hi = total - 1
@@ -169,7 +169,7 @@ func (se *vmp4Session) streamRange(ctx context.Context, w http.ResponseWriter, s
 	if fl, ok := w.(http.Flusher); ok {
 		fl.Flush()
 	}
-	svc.logger.Printf("vmp4 static flushed episode=%s ftyp=%dB moov=%dB", se.entry.episodeID, len(se.ftyp), len(se.moov))
+	m.backend.Logf("vmp4 static flushed episode=%s ftyp=%dB moov=%dB", se.source.EpisodeID, len(se.ftyp), len(se.moov))
 
 	idx := se.layout.SamplesInRange(lo, hi+1)
 	fl, _ := w.(http.Flusher)
@@ -183,12 +183,12 @@ func (se *vmp4Session) streamRange(ctx context.Context, w http.ResponseWriter, s
 		for k := start; k < end; k++ {
 			vsList[k-start] = se.layout.Samples[idx[k]]
 		}
-		plains, err := svc.vmp4SamplesPlain(ctx, se.entry, vsList)
+		plains, err := m.samplesPlain(ctx, se.source, vsList)
 		if err != nil {
 			return err
 		}
 		if start == 0 {
-			svc.logger.Printf("vmp4 first batch ready episode=%s n=%d", se.entry.episodeID, len(plains))
+			m.backend.Logf("vmp4 first batch ready episode=%s n=%d", se.source.EpisodeID, len(plains))
 		}
 		for k := start; k < end; k++ {
 			vs := &se.layout.Samples[idx[k]]

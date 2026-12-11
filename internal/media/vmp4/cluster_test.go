@@ -1,4 +1,4 @@
-package media
+package vmp4
 
 import "testing"
 

@@ -1,9 +1,10 @@
-package media
+package vmp4
 
 import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -35,12 +36,24 @@ func TestZZVmp4ClusterSingleflight(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	s, err := NewService(Config{CacheDir: t.TempDir(), MaxCacheMB: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	entry := &streamEntry{seriesID: "s", episodeID: "e", url: srv.URL}
+	mgr := NewManager(&fakeBackend{
+		fetch: func(ctx context.Context, src Source, start, end int64) ([]byte, int64, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, src.URL, nil)
+			if err != nil {
+				return nil, 0, err
+			}
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return nil, 0, err
+			}
+			defer res.Body.Close()
+			body, err := io.ReadAll(res.Body)
+			return body, start, err
+		},
+	}, t.TempDir(), 1<<20)
 
+	src := Source{SeriesID: "s", EpisodeID: "e", URL: srv.URL}
 	samples := []VirtualSample{
 		{Track: "video", SampleIdx: 0, SrcOffset: 100, Size: 50},
 		{Track: "video", SampleIdx: 1, SrcOffset: 150, Size: 50},
@@ -57,7 +70,7 @@ func TestZZVmp4ClusterSingleflight(t *testing.T) {
 		go func(which int) {
 			defer wg.Done()
 			<-start
-			plain, err := s.vmp4SamplesPlain(ctx, entry, samples)
+			plain, err := mgr.samplesPlain(ctx, src, samples)
 			if which == 0 {
 				res1, err1 = plain, err
 			} else {

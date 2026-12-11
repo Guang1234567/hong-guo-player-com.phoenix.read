@@ -1,7 +1,9 @@
-package media
+package vmp4
 
 import (
 	"container/list"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,7 +20,7 @@ import (
 // 磁盘目录布局：`<root>/<seriesID>/<episodeID>/<track>-<idx>.bin`，
 // 同一部剧（series）的多集归拢到一级目录下。
 //
-// 只做命中查询与回填（内存 → 磁盘）；回源解密与并发去重由 Service 批量簇路径负责。
+// 只做命中查询与回填（内存 → 磁盘）；回源解密与并发去重由 Manager 批量簇路径负责。
 
 const (
 	// vmp4MemMaxBytes 内存 LRU 软上限；一集明文样本通常数 MB，这里预留多集余量。
@@ -35,7 +37,7 @@ type vmp4MemEntry struct {
 }
 
 type vmp4Cache struct {
-	root    string // transparent_proxy 根目录
+	root    string // vmp4/cache 根目录
 	memMax  int64  // 内存字节上限
 	diskMax int64  // 磁盘字节上限
 
@@ -85,6 +87,13 @@ func (c *vmp4Cache) diskPath(series, episode, track string, idx int) string {
 
 func (c *vmp4Cache) memKey(series, episode, track string, idx int) string {
 	return fmt.Sprintf("%s/%s/%s/%d", vmp4SafeID(series), vmp4SafeID(episode), track, idx)
+}
+
+// tempSuffix 生成临时文件名的随机后缀，避免并发落盘互相覆盖。
+func tempSuffix() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }
 
 // --- 内存 LRU ---
@@ -147,7 +156,7 @@ func (c *vmp4Cache) diskPut(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	tmp := path + "." + randomToken()[:8] + ".tmp"
+	tmp := path + "." + tempSuffix() + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		_ = os.Remove(tmp)
 		return err

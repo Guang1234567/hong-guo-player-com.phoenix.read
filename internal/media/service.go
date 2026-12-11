@@ -22,8 +22,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vmp4"
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/parallel"
-	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/singleflight"
 	"github.com/beilunyang/openhongguo/sdk"
 	"github.com/beilunyang/openhongguo/sdk/model"
 )
@@ -124,15 +124,9 @@ type Service struct {
 	// decryptors 按 keyHex 缓存 CENC-AES-CTR 解密器。
 	decryptors sync.Map
 
-	// vmp4 方案 B 样本明文二级缓存（内存 LRU + 磁盘）。
-	vmp4 *vmp4Cache
-	// vmp4Sessions 按 cacheKey 缓存已构建的虚拟 MP4 会话（布局 + moov 字节）。
-	vmp4Sessions sync.Map
-	// vmp4FetchSem 限制批量回源簇的并发数，避免冷启动一次性打出过多上游 Range。
-	vmp4FetchSem *parallel.Semaphore
-	// clusterFlight 批量回源簇单飞去重：同一区间并发只回源一次，等待者复用首取者
-	// 拉回的密文段，本地各自切片解密，不重复发上游 Range。
-	clusterFlight *singleflight.Group[clusterResult]
+	// vmp4 方案 B「虚拟可寻址 MP4」管理器：样本明文缓存、虚拟会话、回源限流与簇单飞，
+	// 内部状态全部收敛到 vmp4 子包，Service 仅作为其 Backend 适配层。
+	vmp4 *vmp4.Manager
 }
 
 // Config configures the media proxy/decrypt service.
@@ -202,10 +196,9 @@ func NewService(cfg Config) (*Service, error) {
 		inflight:      make(map[string]*inflightJob),
 		decryptSem:    parallel.NewSemaphore(cfg.MaxConcurrent),
 		imgSem:        parallel.NewSemaphore(8),
-		vmp4FetchSem:  parallel.NewSemaphore(4),
-		clusterFlight: singleflight.New[clusterResult](),
-		vmp4:          newVmp4Cache(filepath.Join(cfg.CacheDir, "transparent_proxy"), cfg.MaxCacheMB*1024*1024),
 	}
+
+	s.vmp4 = vmp4.NewManager(s, filepath.Join(cfg.CacheDir, "vmp4", "cache"), cfg.MaxCacheMB*1024*1024)
 
 	go s.cleanupLoop()
 	return s, nil
@@ -241,8 +234,8 @@ func (s *Service) ClearCache() error {
 	s.mu.Unlock()
 
 	if s.vmp4 != nil {
-		s.vmp4.Clear()
-		_ = os.RemoveAll(filepath.Join(s.cacheDir, "transparent_proxy"))
+		s.vmp4.ClearCache()
+		_ = os.RemoveAll(filepath.Join(s.cacheDir, "vmp4", "cache"))
 	}
 
 	entries, err := os.ReadDir(s.cacheDir)
@@ -1333,9 +1326,9 @@ func (s *Service) cleanupLoop() {
 		s.mu.Unlock()
 		s.evictCacheIfNeeded()
 		if s.vmp4 != nil {
-			s.vmp4.evictDisk()
+			s.vmp4.EvictDisk()
+			s.vmp4.PruneSessions()
 		}
-		s.pruneVmp4Sessions()
 	}
 }
 

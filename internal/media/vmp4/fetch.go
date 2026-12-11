@@ -1,11 +1,15 @@
-package media
+package vmp4
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/parallel"
 )
+
+// errSampleOutOfRange 回源缓冲不足以切出该样本（越界），避免静默截断出垃圾数据。
+var errSampleOutOfRange = errors.New("sample out of range")
 
 // vmp4ClusterGap 相邻样本源偏移间隙不超过该阈值即并入同一回源簇；上游样本物理
 // 连续（间隙为 0），留少量容差覆盖盒对齐空洞，避免为每个小音频包单独打一次 Range。
@@ -58,19 +62,29 @@ func vmp4ClusterKey(series, episode string, start, end uint64) string {
 	return fmt.Sprintf("%s/%s/%d-%d", vmp4SafeID(series), vmp4SafeID(episode), start, end)
 }
 
-// vmp4SamplesPlain 批量取一组样本的解密明文。先查二级缓存，命中直接复用；未命中样本
+// sliceSampleRange 按实际 Range 起始偏移从回源缓冲中切出单个样本；越界直接报错，
+// 避免静默截断出垃圾数据。
+func sliceSampleRange(raw []byte, baseStart, offset, size uint64) ([]byte, error) {
+	rel := offset - baseStart
+	if size == 0 || rel < 0 || rel+size > uint64(len(raw)) {
+		return nil, errSampleOutOfRange
+	}
+	return raw[rel : rel+size], nil
+}
+
+// samplesPlain 批量取一组样本的解密明文。先查二级缓存，命中直接复用；未命中样本
 // 按上游源偏移聚簇，簇间受限并发、每簇一次 Range 取回整段密文，本地逐样本切片解密并
 // 回填缓存，把冷启动时的 N 次串行上游往返压缩为少量簇请求。同区间并发簇经 singleflight
 // 合并到一次回源，其余等待首取者的密文段复用。
-func (s *Service) vmp4SamplesPlain(ctx context.Context, entry *streamEntry, vs []VirtualSample) ([][]byte, error) {
+func (m *Manager) samplesPlain(ctx context.Context, src Source, vs []VirtualSample) ([][]byte, error) {
 	plain := make([][]byte, len(vs))
-	stat := vmp4SourceStatFromCtx(ctx)
+	stat := sourceStatFromCtx(ctx)
 	var missing []vmp4Miss
 	for i := range vs {
-		d, src, ok := s.vmp4.peekSource(entry.seriesID, entry.episodeID, vs[i].Track, vs[i].SampleIdx)
+		d, srcHit, ok := m.cache.peekSource(src.SeriesID, src.EpisodeID, vs[i].Track, vs[i].SampleIdx)
 		if ok {
 			plain[i] = d
-			stat.add(src)
+			stat.add(srcHit)
 		} else {
 			missing = append(missing, vmp4Miss{i, vs[i]})
 		}
@@ -79,7 +93,7 @@ func (s *Service) vmp4SamplesPlain(ctx context.Context, entry *streamEntry, vs [
 		return plain, nil
 	}
 
-	dec, err := s.decryptorFor(entry.keyHex)
+	dec, err := m.backend.Decryptor(src.KeyHex)
 	if err != nil {
 		return nil, err
 	}
@@ -90,14 +104,14 @@ func (s *Service) vmp4SamplesPlain(ctx context.Context, entry *streamEntry, vs [
 	// fillCluster 从已回源的密文段切片解密簇内样本，回填缓存与结果切片；
 	// 返回首个切片 / 解密错误。各 goroutine 写入 plain 的下标互不重叠，无需互斥。
 	fillCluster := func(cl []vmp4Miss, raw []byte, base int64) error {
-		for _, m := range cl {
-			slice, err := sliceSampleRange(raw, uint64(base), m.vs.SrcOffset, uint64(m.vs.Size))
+		for _, mm := range cl {
+			slice, err := sliceSampleRange(raw, uint64(base), mm.vs.SrcOffset, uint64(mm.vs.Size))
 			if err != nil {
 				return err
 			}
 			var sample []byte
-			if dec != nil && len(m.vs.IV) > 0 {
-				p, err := dec.decrypt(slice, m.vs.IV, m.vs.Subs)
+			if dec != nil && len(mm.vs.IV) > 0 {
+				p, err := dec.Decrypt(slice, mm.vs.IV, mm.vs.Subs)
 				if err != nil {
 					return err
 				}
@@ -105,8 +119,8 @@ func (s *Service) vmp4SamplesPlain(ctx context.Context, entry *streamEntry, vs [
 			} else {
 				sample = slice
 			}
-			s.vmp4.Put(entry.seriesID, entry.episodeID, m.vs.Track, m.vs.SampleIdx, sample)
-			plain[m.i] = sample
+			m.cache.Put(src.SeriesID, src.EpisodeID, mm.vs.Track, mm.vs.SampleIdx, sample)
+			plain[mm.i] = sample
 			stat.add(srcCDN)
 		}
 		return nil
@@ -119,14 +133,14 @@ func (s *Service) vmp4SamplesPlain(ctx context.Context, entry *streamEntry, vs [
 			start := cl[0].vs.SrcOffset
 			last := cl[len(cl)-1].vs
 			end := last.SrcOffset + uint64(last.Size) - 1
-			key := vmp4ClusterKey(entry.seriesID, entry.episodeID, start, end)
+			key := vmp4ClusterKey(src.SeriesID, src.EpisodeID, start, end)
 
 			// 同区间并发只回源一次：首取者占信号量回源，其余等待复用其密文段，
 			// 不重复占用回源信号量、不发 Range。
-			res, err := s.clusterFlight.Do(gctx, key, func() (clusterResult, error) {
+			res, err := m.flight.Do(gctx, key, func() (clusterResult, error) {
 				var res clusterResult
-				ferr := s.vmp4FetchSem.Run(gctx, func() error {
-					raw, base, ferr := s.fetchSourceRange(gctx, entry, int64(start), int64(end))
+				ferr := m.fetchSem.Run(gctx, func() error {
+					raw, base, ferr := m.backend.FetchSource(gctx, src, int64(start), int64(end))
 					if ferr != nil {
 						return ferr
 					}

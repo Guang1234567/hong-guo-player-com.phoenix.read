@@ -1,38 +1,40 @@
-package media
+package vmp4
 
 import (
 	"bytes"
 	"strings"
 	"testing"
+
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/mp4box"
 )
 
 func TestZZProgressiveMoov(t *testing.T) {
-	vid := &ParsedTrack{
+	vid := &mp4box.ParsedTrack{
 		ID: 1, Type: "video", Timescale: 30000,
 		TkhdBox:        dummyBox("tkhd"),
 		MdhdBox:        dummyBox("mdhd"),
 		HdlrBox:        dummyBox("hdlr"),
 		MediaHeaderBox: dummyBox("vmhd"),
 		CleanStsdBox:   dummyBox("stsd"),
-		Samples: []Mp4Sample{
+		Samples: []mp4box.Mp4Sample{
 			{Index: 0, Offset: 100, Size: 50, Duration: 33, IsSync: true},
 			{Index: 1, Offset: 200, Size: 40, Duration: 33},
 			{Index: 2, Offset: 300, Size: 60, Duration: 33},
 		},
 	}
-	aud := &ParsedTrack{
+	aud := &mp4box.ParsedTrack{
 		ID: 2, Type: "audio", Timescale: 48000,
 		TkhdBox:        dummyBox("tkhd"),
 		MdhdBox:        dummyBox("mdhd"),
 		HdlrBox:        dummyBox("hdlr"),
 		MediaHeaderBox: dummyBox("smhd"),
 		CleanStsdBox:   dummyBox("stsd"),
-		Samples: []Mp4Sample{
+		Samples: []mp4box.Mp4Sample{
 			{Index: 0, Offset: 150, Size: 10, Duration: 1024},
 			{Index: 1, Offset: 250, Size: 10, Duration: 1024},
 		},
 	}
-	m := &ParsedMp4{MvhdTimescale: 30000, VideoTrack: vid, AudioTrack: aud}
+	m := &mp4box.ParsedMp4{MvhdTimescale: 30000, VideoTrack: vid, AudioTrack: aud}
 	m.MvhdBox = dummyBox("mvhd")
 
 	layout := BuildVirtualLayout(m)
@@ -79,6 +81,6 @@ func TestZZProgressiveMoov(t *testing.T) {
 // dummyBox 造一个指定类型的最小合法盒（8 字节头 + 空 body），供占位复用。
 func dummyBox(typ string) []byte {
 	var b bytes.Buffer
-	mp4WriteBox(&b, typ)
+	mp4box.WriteBox(&b, typ)
 	return b.Bytes()
 }

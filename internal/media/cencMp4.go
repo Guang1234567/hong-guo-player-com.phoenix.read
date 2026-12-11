@@ -18,67 +18,18 @@ import (
 	"errors"
 
 	"github.com/Eyevinn/mp4ff/mp4"
+
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/mp4box"
 )
 
-// SubsampleRange 描述一个样本内一段 clear / encrypted 字节（对齐前端 SubsampleRange）。
-type SubsampleRange struct {
-	Clear     uint16
-	Encrypted uint32
-}
-
-// Mp4Sample 描述一个样本（对齐上游 Mp4Sample）。
-type Mp4Sample struct {
-	Index      int
-	Offset     uint64 // 文件内绝对字节偏移
-	Size       uint32
-	Dts        uint64
-	CtsOffset  int32
-	Duration   uint32
-	IsSync     bool
-	IV         []byte           // 每样本 IV（CENC），未保护时为 nil
-	Subsamples []SubsampleRange // subsample 加密分段；nil 表示整样本按流加密
-}
-
-// ParsedTrack 解析出的一条轨（视频或音频，对齐上游 ParsedTrack）。
-type ParsedTrack struct {
-	ID        uint32
-	Type      string // "video" | "audio"
-	Timescale uint32
-	Duration  uint64
-
-	Encrypted bool // 该轨是否为 CENC 加密
-	IVSize    byte // tenc 默认每样本 IV 长度（8 或 16）
-
-	TkhdBox        []byte // 原始盒字节（组 init 时复用，duration 清零）
-	MdhdBox        []byte
-	HdlrBox        []byte
-	MediaHeaderBox []byte // vmhd / smhd
-	CleanStsdBox   []byte // 已剥离 sinf 的明文 stsd 整盒
-	Samples        []Mp4Sample
-}
-
-// GopSegment 一个 GOP 段：视频样本区间 + 按时间对齐的音频样本区间（对齐上游 GopSegment）。
-type GopSegment struct {
-	Index      int
-	StartSec   float64
-	EndSec     float64
-	VideoStart int
-	VideoEnd   int // exclusive
-	AudioStart int
-	AudioEnd   int // exclusive
-	MinByte    uint64
-	MaxByte    uint64 // inclusive
-}
-
-// ParsedMp4 解析结果（对齐上游 ParsedMp4）。
-type ParsedMp4 struct {
-	DurationSec   float64
-	MvhdTimescale uint32
-	MvhdBox       []byte // 原始 mvhd 盒字节（渐进 moov 复用，保留真实 timescale/duration）
-	VideoTrack    *ParsedTrack
-	AudioTrack    *ParsedTrack
-	Segments      []GopSegment
-}
+// 数据模型上提到中立包 mp4box；这里用类型别名保留 media 包内既有命名，散落引用无需改动。
+type (
+	SubsampleRange = mp4box.SubsampleRange
+	Mp4Sample      = mp4box.Mp4Sample
+	ParsedTrack    = mp4box.ParsedTrack
+	GopSegment     = mp4box.GopSegment
+	ParsedMp4      = mp4box.ParsedMp4
+)
 
 // --- moov / 样本表解析（mp4ff） -------------------------------------------
 
@@ -445,119 +396,21 @@ func buildGopSegments(video, audio *ParsedTrack) []GopSegment {
 
 // --- fMP4 组包 -------------------------------------------------------------
 
+// 盒字节编码辅助委托中立包 mp4box；小写包装保留 media 包内既有调用命名。
 func mp4WriteBox(b *bytes.Buffer, typ string, children ...[]byte) {
-	var bodyLen int
-	for _, c := range children {
-		bodyLen += len(c)
-	}
-	var hdr [8]byte
-	binary.BigEndian.PutUint32(hdr[0:4], uint32(8+bodyLen))
-	copy(hdr[4:8], typ)
-	b.Write(hdr[:])
-	for _, c := range children {
-		b.Write(c)
-	}
+	mp4box.WriteBox(b, typ, children...)
 }
 
 func mp4WriteFullBox(b *bytes.Buffer, typ string, ver byte, flags uint32, children ...[]byte) {
-	var vf [4]byte
-	vf[0] = ver
-	vf[1] = byte(flags >> 16)
-	vf[2] = byte(flags >> 8)
-	vf[3] = byte(flags)
-	mp4WriteBox(b, typ, append([][]byte{vf[:]}, children...)...)
+	mp4box.WriteFullBox(b, typ, ver, flags, children...)
 }
 
-func mp4PutU32(buf []byte, off int, v uint32) { binary.BigEndian.PutUint32(buf[off:], v) }
-func mp4PutI32(buf []byte, off int, v int32)  { binary.BigEndian.PutUint32(buf[off:], uint32(v)) }
-func mp4PutU64(buf []byte, off int, v uint64) { binary.BigEndian.PutUint64(buf[off:], v) }
-
-// BuildInitSegment 生成该轨的 fMP4 初始化段（ftyp+moov）。
-func (t *ParsedTrack) BuildInitSegment() []byte {
-	ftypPayload := []byte{
-		0x69, 0x73, 0x6f, 0x35, // iso5
-		0x00, 0x00, 0x00, 0x01, // minor version
-		0x69, 0x73, 0x6f, 0x6d, // isom
-		0x69, 0x73, 0x6f, 0x35, // iso5
-		0x64, 0x61, 0x73, 0x68, // dash
-		0x6d, 0x70, 0x34, 0x31, // mp41
-	}
-	var ftyp bytes.Buffer
-	mp4WriteBox(&ftyp, "ftyp", ftypPayload)
-
-	// mvhd v0，duration=0（MSE 用 MediaSource.duration + 分片时长）
-	mvhdBody := make([]byte, 96)
-	mp4PutU32(mvhdBody, 8, t.Timescale)
-	mp4PutU32(mvhdBody, 12, 0)
-	mp4PutU32(mvhdBody, 16, 0x00010000) // rate 1.0
-	mvhdBody[20] = 0x01                 // volume 1.0
-	mp4PutU32(mvhdBody, 32, 0x00010000)
-	mp4PutU32(mvhdBody, 48, 0x00010000)
-	mp4PutU32(mvhdBody, 64, 0x40000000)
-	mp4PutU32(mvhdBody, 92, t.ID+1) // next_track_ID
-	var mvhd bytes.Buffer
-	mp4WriteFullBox(&mvhd, "mvhd", 0, 0, mvhdBody)
-
-	// tkhd / mdhd duration 清零
-	tkhd := append([]byte(nil), t.TkhdBox...)
-	if tkhd[8] == 0 {
-		mp4PutU32(tkhd, 8+20, 0)
-	} else {
-		mp4PutU64(tkhd, 8+28, 0)
-	}
-	mdhd := append([]byte(nil), t.MdhdBox...)
-	if mdhd[8] == 0 {
-		mp4PutU32(mdhd, 8+16, 0)
-	} else {
-		mp4PutU64(mdhd, 8+24, 0)
-	}
-
-	// dinf + 空 dref
-	var urlBox bytes.Buffer
-	mp4WriteFullBox(&urlBox, "url ", 0, 1)
-	drefCnt := make([]byte, 4)
-	mp4PutU32(drefCnt, 0, 1)
-	var dref bytes.Buffer
-	mp4WriteFullBox(&dref, "dref", 0, 0, drefCnt, urlBox.Bytes())
-	var dinf bytes.Buffer
-	mp4WriteBox(&dinf, "dinf", dref.Bytes())
-
-	zero4 := make([]byte, 4)
-	zero8 := make([]byte, 8)
-	var stts, stsc, stsz, stco bytes.Buffer
-	mp4WriteFullBox(&stts, "stts", 0, 0, zero4)
-	mp4WriteFullBox(&stsc, "stsc", 0, 0, zero4)
-	mp4WriteFullBox(&stsz, "stsz", 0, 0, zero8)
-	mp4WriteFullBox(&stco, "stco", 0, 0, zero4)
-	var stbl bytes.Buffer
-	mp4WriteBox(&stbl, "stbl", t.CleanStsdBox, stts.Bytes(), stsc.Bytes(), stsz.Bytes(), stco.Bytes())
-
-	var minf bytes.Buffer
-	mp4WriteBox(&minf, "minf", t.MediaHeaderBox, dinf.Bytes(), stbl.Bytes())
-	var mdia bytes.Buffer
-	mp4WriteBox(&mdia, "mdia", mdhd, t.HdlrBox, minf.Bytes())
-	var trak bytes.Buffer
-	mp4WriteBox(&trak, "trak", tkhd, mdia.Bytes())
-
-	// mvex -> trex
-	trexBody := make([]byte, 20)
-	mp4PutU32(trexBody, 0, t.ID)
-	mp4PutU32(trexBody, 4, 1) // default_sample_description_index
-	var trex bytes.Buffer
-	mp4WriteFullBox(&trex, "trex", 0, 0, trexBody)
-	var mvex bytes.Buffer
-	mp4WriteBox(&mvex, "mvex", trex.Bytes())
-
-	var moov bytes.Buffer
-	mp4WriteBox(&moov, "moov", mvhd.Bytes(), trak.Bytes(), mvex.Bytes())
-
-	var out bytes.Buffer
-	out.Write(ftyp.Bytes())
-	out.Write(moov.Bytes())
-	return out.Bytes()
-}
+func mp4PutU32(buf []byte, off int, v uint32) { mp4box.PutU32(buf, off, v) }
+func mp4PutI32(buf []byte, off int, v int32)  { mp4box.PutI32(buf, off, v) }
+func mp4PutU64(buf []byte, off int, v uint64) { mp4box.PutU64(buf, off, v) }
 
 // BuildMediaSegment 生成一轨一个 moof+mdat；payloads 与 samples 一一对应。
+// BuildInitSegment 已上提中立包 mp4box（*ParsedTrack 方法）。
 func BuildMediaSegment(trackID, seqNum uint32, samples []Mp4Sample, payloads [][]byte) []byte {
 	count := len(samples)
 	var baseDts uint64

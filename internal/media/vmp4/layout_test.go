@@ -1,26 +1,28 @@
-package media
+package vmp4
 
 import (
 	"testing"
+
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/mp4box"
 )
 
 func TestZZVirtualLayout(t *testing.T) {
-	video := &ParsedTrack{
+	video := &mp4box.ParsedTrack{
 		ID: 1, Type: "video",
-		Samples: []Mp4Sample{
+		Samples: []mp4box.Mp4Sample{
 			{Index: 0, Offset: 100, Size: 50, Duration: 33, IsSync: true},
 			{Index: 1, Offset: 200, Size: 40, Duration: 33},
 			{Index: 2, Offset: 300, Size: 60, Duration: 33},
 		},
 	}
-	audio := &ParsedTrack{
+	audio := &mp4box.ParsedTrack{
 		ID: 2, Type: "audio",
-		Samples: []Mp4Sample{
+		Samples: []mp4box.Mp4Sample{
 			{Index: 0, Offset: 150, Size: 10, Duration: 1024},
 			{Index: 1, Offset: 250, Size: 10, Duration: 1024},
 		},
 	}
-	m := &ParsedMp4{VideoTrack: video, AudioTrack: audio}
+	m := &mp4box.ParsedMp4{VideoTrack: video, AudioTrack: audio}
 
 	l := BuildVirtualLayout(m)
 

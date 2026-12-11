@@ -1,4 +1,4 @@
-package media
+package vmp4
 
 import (
 	"errors"
@@ -8,32 +8,21 @@ import (
 	"time"
 )
 
-// ServeVMP4 方案 B：对外伪装成完整明文渐进 MP4，按浏览器字节 Range 按需回源解密样本。
-// 不建 MSE，原生 <video>.src 直喂即可解码并支持原生拖动进度条。
-func (s *Service) ServeVMP4(w http.ResponseWriter, r *http.Request, token string) {
+// ServeSource 方案 B 入口：对外伪装成完整明文渐进 MP4，按浏览器字节 Range 按需回源
+// 解密样本。不建 MSE，原生 <video>.src 直喂即可解码并支持原生拖动进度条。
+//
+// token → Source 的解析、过期与编码兜底判定由上层完成；本方法只负责会话构建与
+// 字节 Range 分发。
+func (m *Manager) ServeSource(w http.ResponseWriter, r *http.Request, src Source) {
 	dbgStart := time.Now()
-	entry, ok := s.lookupEntry(token)
-	if !ok || time.Now().After(entry.expiresAt) {
-		http.Error(w, "stream token expired or not found", http.StatusNotFound)
-		return
-	}
-	if isUnsupportedCodec(entry.codec) {
-		http.Error(w, "该清晰度为私有编码(bytevc2)，暂不支持播放", http.StatusNotImplemented)
-		return
-	}
-	// 独立音轨仍走旧 ffmpeg 兜底，不进入按需解密虚拟 MP4 链路。
-	if entry.audioURL != "" {
-		http.Error(w, "separate audio track unsupported in vmp4", http.StatusNotImplemented)
-		return
-	}
-	s.logger.Printf("vmp4 req episode=%s range=%s", entry.episodeID, r.Header.Get("Range"))
+	m.backend.Logf("vmp4 req episode=%s range=%s", src.EpisodeID, r.Header.Get("Range"))
 
-	se, err := s.vmp4Session(r.Context(), entry)
+	se, err := m.session(r.Context(), src)
 	if err != nil {
 		http.Error(w, "moov unavailable", http.StatusNotFound)
 		return
 	}
-	s.logger.Printf("vmp4 session ready episode=%s %s", entry.episodeID, time.Since(dbgStart).Round(time.Millisecond))
+	m.backend.Logf("vmp4 session ready episode=%s %s", src.EpisodeID, time.Since(dbgStart).Round(time.Millisecond))
 	total := se.TotalBytes()
 	if total == 0 {
 		http.Error(w, "empty media", http.StatusNotFound)
@@ -60,9 +49,9 @@ func (s *Service) ServeVMP4(w http.ResponseWriter, r *http.Request, token string
 		w.Header().Set("X-VMP4-Cache", "stream")
 		w.Header().Set("Content-Length", strconv.FormatInt(int64(total), 10))
 		w.WriteHeader(http.StatusOK)
-		s.logger.Printf("vmp4 response header sent 200 episode=%s %s", entry.episodeID, time.Since(dbgStart).Round(time.Millisecond))
-		if err := se.writeFull(ctx, w, s); err != nil {
-			s.logger.Printf("vmp4 response full stream failed (episode=%s): %v", entry.episodeID, err)
+		m.backend.Logf("vmp4 response header sent 200 episode=%s %s", src.EpisodeID, time.Since(dbgStart).Round(time.Millisecond))
+		if err := se.writeFull(ctx, w, m); err != nil {
+			m.backend.Logf("vmp4 response full stream failed (episode=%s): %v", src.EpisodeID, err)
 		}
 		return
 	}
@@ -74,22 +63,22 @@ func (s *Service) ServeVMP4(w http.ResponseWriter, r *http.Request, token string
 		w.Header().Set("Content-Length", strconv.FormatInt(int64(total-rng.lo), 10))
 		w.Header().Set("X-VMP4-Cache", "stream")
 		w.WriteHeader(http.StatusPartialContent)
-		s.logger.Printf("vmp4 header sent 206 episode=%s %s", entry.episodeID, time.Since(dbgStart).Round(time.Millisecond))
-		if err := se.streamRange(ctx, w, s, rng.lo, total-1); err != nil {
-			s.logger.Printf("vmp4 stream failed (episode=%s): %v", entry.episodeID, err)
+		m.backend.Logf("vmp4 header sent 206 episode=%s %s", src.EpisodeID, time.Since(dbgStart).Round(time.Millisecond))
+		if err := se.streamRange(ctx, w, m, rng.lo, total-1); err != nil {
+			m.backend.Logf("vmp4 stream failed (episode=%s): %v", src.EpisodeID, err)
 		}
 		return
 	}
 
 	// 闭合区间：只取请求区间，量小，内存切片后一次性回写。先取完样本计数，再写来源头。
-	body, err := se.readRange(ctx, s, rng.lo, rng.hi)
+	body, err := se.readRange(ctx, m, rng.lo, rng.hi)
 	if err != nil {
 		if errors.Is(err, ErrRangeUnsatisfiable) {
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", total))
 			http.Error(w, "range unsatisfiable", http.StatusRequestedRangeNotSatisfiable)
 			return
 		}
-		s.logger.Printf("vmp4 read failed (episode=%s): %v", entry.episodeID, err)
+		m.backend.Logf("vmp4 read failed (episode=%s): %v", src.EpisodeID, err)
 		http.Error(w, "vmp4 read failed", http.StatusBadGateway)
 		return
 	}

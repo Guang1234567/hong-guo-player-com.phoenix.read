@@ -1,6 +1,10 @@
-package media
+package vmp4
 
-import "sort"
+import (
+	"sort"
+
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/mp4box"
+)
 
 // 阶段 1：虚拟可寻址 MP4（方案 B）的文件布局模型。
 //
@@ -27,7 +31,7 @@ type VirtualSample struct {
 	SrcOffset uint64 // 上游密文文件内绝对偏移（回源取密文用）
 	Size      uint32 // 样本字节数（CTR 解密等长，明文大小一致）
 	IV        []byte
-	Subs      []SubsampleRange
+	Subs      []mp4box.SubsampleRange
 	Dts       uint64
 	CtsOffset int32
 	Duration  uint32
@@ -54,7 +58,7 @@ type VirtualLayout struct {
 
 // BuildVirtualLayout 从已解析的双轨样本表构建全局布局。样本按上游文件绝对偏移
 // 升序排列（稳定排序，保留音视频交错顺序），并累算出 mdat payload 内相对偏移。
-func BuildVirtualLayout(m *ParsedMp4) *VirtualLayout {
+func BuildVirtualLayout(m *mp4box.ParsedMp4) *VirtualLayout {
 	l := &VirtualLayout{
 		FtypSize: ftypBoxSize,
 		MdatHdr:  mdatHeaderSize,

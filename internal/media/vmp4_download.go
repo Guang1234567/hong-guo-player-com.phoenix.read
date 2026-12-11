@@ -1,53 +1,39 @@
 package media
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vmp4"
 )
 
-// downloadRecorder 包裹 ServeVMP4Play 的 ResponseWriter：响应头与状态先暂存，
-// 成功路径的媒体字节直接落盘，不回传给浏览器；失败响应体丢弃。落盘结果由
-// ServeVMP4Download 统一判定后再回写 JSON。
-type downloadRecorder struct {
-	file     *os.File
-	header   http.Header
-	status   int
-	writeErr error
-}
-
-func (d *downloadRecorder) Header() http.Header { return d.header }
-
-func (d *downloadRecorder) WriteHeader(code int) { d.status = code }
-
-func (d *downloadRecorder) Write(p []byte) (int, error) {
-	if d.status == 0 {
-		d.status = http.StatusOK
-	}
-	// 非 2xx 是错误响应，其文本不当媒体字节落盘。
-	if d.status < 200 || d.status >= 300 {
-		return len(p), nil
-	}
-	n, err := d.file.Write(p)
-	if err != nil {
-		d.writeErr = err
-	}
-	return n, err
-}
-
-// ServeVMP4Download 基于 vmp4 链路把整集明文 MP4 落盘到本机 Downloads 目录。
-// 复用 ServeVMP4Play 完成 token 校验、编码 / 音轨兜底判定与按需解密分发；本方法只在
-// 其外层包一层落盘拦截器，不改动 ServeVMP4Play 及其下游。
+// ServeVMP4Download 自建流式落盘管道，把整集解密为明文 MP4；不经过 ServeVMP4Play，也不调用 ffmpeg。
 //
-// 落盘布局：<HOME>/Downloads/<剧名>_<seriesID>/<第N集>_<episodeID>.mp4
-// 先写 .part 临时文件，失败回滚删除；成功再 rename 为最终文件（覆盖同名旧文件）。
+// 流程：校验 token / 编码 / 音轨 → 拉 moov 解析样本表 → 生成明文 ftyp/moov/mdat 头 →
+// 单条连续流回源 mdat 密文 → 逐样本解密并按序写盘 → 校验字节数后 rename 提交。
+// 回源边读边解边写，不在内存囤整集密文或明文；下载路径不写样本磁盘缓存。
+//
+// 落盘布局：<HOME>/Downloads/huo_guo_downloads/<剧名>_<seriesID>/<第N集>_<episodeID>.mp4
 func (s *Service) ServeVMP4Download(w http.ResponseWriter, r *http.Request, token string) {
 	entry, ok := s.lookupEntry(token)
-	if !ok {
+	if !ok || time.Now().After(entry.expiresAt) {
 		http.Error(w, "stream token expired or not found", http.StatusNotFound)
+		return
+	}
+	if isUnsupportedCodec(entry.codec) {
+		http.Error(w, "该清晰度为私有编码(bytevc2)，暂不支持下载", http.StatusNotImplemented)
+		return
+	}
+	// 独立音轨仍走旧 ffmpeg 兜底，不进入本按需解密落盘管道。
+	if entry.audioURL != "" {
+		http.Error(w, "separate audio track unsupported in vmp4", http.StatusNotImplemented)
 		return
 	}
 
@@ -90,25 +76,114 @@ func (s *Service) ServeVMP4Download(w http.ResponseWriter, r *http.Request, toke
 		return
 	}
 
-	rec := &downloadRecorder{file: f, header: http.Header{}}
-	// 复用播放链路：校验、解密、会话与字节分发全部由 ServeVMP4Play 完成，此处不改其逻辑。
-	// 派生一份带 Range: bytes=0- 的请求，使下游走开放区间流式分支；Clone 不污染原始请求。
-	playReq := r.Clone(r.Context())
-	playReq.Header.Set("Range", "bytes=0-")
-	s.ServeVMP4Play(rec, playReq, token)
+	ctx := r.Context()
+	started := time.Now()
 
-	closeErr := f.Close()
-	success := rec.status >= 200 && rec.status < 300 && rec.writeErr == nil && closeErr == nil
-	if !success {
+	// abort 关闭并删除半成品，回写错误响应。
+	abort := func(code int, msg string) {
+		_ = f.Close()
 		_ = os.Remove(part)
-		// 透传播放链路给出的错误状态；未知错误按 500 处理。
-		status := rec.status
-		if status == 0 || status < 200 || status >= 300 {
-			if status == 0 {
-				status = http.StatusInternalServerError
+		http.Error(w, msg, code)
+	}
+
+	// 1. 解析样本表（复用 moov 缓存，不下载整集）。
+	parsed, err := s.loadParsedMoov(ctx, entry)
+	if err != nil {
+		abort(http.StatusBadGateway, "parse moov: "+err.Error())
+		return
+	}
+
+	// 2. 布局与明文容器头。
+	layout := vmp4.BuildVirtualLayout(parsed)
+	moov := vmp4.BuildProgressiveMoov(parsed, layout)
+	samples := layout.Samples
+	if len(samples) == 0 {
+		abort(http.StatusBadGateway, "empty media")
+		return
+	}
+	ftyp := vmp4.FtypBox()
+	mdatHdr := vmp4.MdatHeader(layout.MdatBytes)
+
+	if _, err := f.Write(ftyp); err != nil {
+		abort(http.StatusInternalServerError, "write ftyp: "+err.Error())
+		return
+	}
+	if _, err := f.Write(moov); err != nil {
+		abort(http.StatusInternalServerError, "write moov: "+err.Error())
+		return
+	}
+	if _, err := f.Write(mdatHdr); err != nil {
+		abort(http.StatusInternalServerError, "write mdat header: "+err.Error())
+		return
+	}
+
+	dec, err := s.decryptorFor(entry.keyHex)
+	if err != nil {
+		abort(http.StatusBadGateway, "decryptor: "+err.Error())
+		return
+	}
+
+	// 3. 单条连续流回源整集 mdat 密文。
+	srcStart := samples[0].SrcOffset
+	last := samples[len(samples)-1]
+	srcEnd := last.SrcOffset + uint64(last.Size) - 1
+	body, base, err := s.fetchSourceStream(ctx, entry, int64(srcStart), int64(srcEnd))
+	if err != nil {
+		abort(http.StatusBadGateway, "fetch source: "+err.Error())
+		return
+	}
+	defer body.Close()
+
+	reader := bufio.NewReader(body)
+	cur := base
+	var written uint64
+
+	for i := range samples {
+		vs := &samples[i]
+
+		// 跳过样本之间的对齐空洞。
+		if vs.SrcOffset > uint64(cur) {
+			gap := int64(vs.SrcOffset) - cur
+			if _, err := io.CopyN(io.Discard, reader, gap); err != nil {
+				abort(http.StatusBadGateway, "skip gap: "+err.Error())
+				return
 			}
-			http.Error(w, "download failed", status)
 		}
+
+		cipher := make([]byte, int(vs.Size))
+		if _, err := io.ReadFull(reader, cipher); err != nil {
+			abort(http.StatusBadGateway, "read sample: "+err.Error())
+			return
+		}
+		cur = int64(vs.SrcOffset) + int64(vs.Size)
+
+		var plain []byte
+		if dec != nil && len(vs.IV) > 0 {
+			p, err := dec.Decrypt(cipher, vs.IV, vs.Subs)
+			if err != nil {
+				abort(http.StatusBadGateway, "decrypt: "+err.Error())
+				return
+			}
+			plain = p
+		} else {
+			plain = cipher
+		}
+
+		if _, err := f.Write(plain); err != nil {
+			abort(http.StatusInternalServerError, "write sample: "+err.Error())
+			return
+		}
+		written += uint64(vs.Size)
+	}
+
+	if written != layout.MdatBytes {
+		abort(http.StatusBadGateway, fmt.Sprintf("size mismatch: wrote %d, want %d", written, layout.MdatBytes))
+		return
+	}
+
+	if err := f.Close(); err != nil {
+		_ = os.Remove(part)
+		http.Error(w, "close file: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 
@@ -119,6 +194,9 @@ func (s *Service) ServeVMP4Download(w http.ResponseWriter, r *http.Request, toke
 		http.Error(w, "commit file: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+
+	s.logger.Printf("vmp4 download episode=%s samples=%d bytes=%d %s",
+		entry.episodeID, len(samples), written, time.Since(started).Round(time.Millisecond))
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "path": final})

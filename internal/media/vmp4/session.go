@@ -87,8 +87,8 @@ func (se *vmp4Session) writeFull(ctx context.Context, w http.ResponseWriter, m *
 	return nil
 }
 
-// buildFtyp 生成 28 字节 ftyp 盒（对齐上游渐进 MP4 的 ftypBoxSize）。
-func buildFtyp() []byte {
+// FtypBox 生成 28 字节 ftyp 盒（对齐上游渐进 MP4 的 ftypBoxSize）。
+func FtypBox() []byte {
 	var payload bytes.Buffer
 	payload.WriteString("mp41") // major brand
 	payload.Write([]byte{0, 0, 0, 1})
@@ -100,8 +100,8 @@ func buildFtyp() []byte {
 	return b.Bytes()
 }
 
-// buildMdatHeader 生成 8 字节 mdat 盒头（32 位 size + 'mdat'），payload 为样本明文总长。
-func buildMdatHeader(payloadBytes uint64) []byte {
+// MdatHeader 生成 8 字节 mdat 盒头（32 位 size + 'mdat'），payload 为样本明文总长。
+func MdatHeader(payloadBytes uint64) []byte {
 	hdr := make([]byte, 8)
 	mp4box.PutU32(hdr, 0, uint32(8+payloadBytes))
 	copy(hdr[4:8], "mdat")

@@ -77,9 +77,9 @@ func zzBuildTestSession(t *testing.T) (*Manager, *vmp4Session) {
 		source:  Source{SeriesID: "s", EpisodeID: "e"},
 		parsed:  m,
 		layout:  layout,
-		ftyp:    buildFtyp(),
+		ftyp:    FtypBox(),
 		moov:    moov,
-		mdatHdr: buildMdatHeader(layout.MdatBytes),
+		mdatHdr: MdatHeader(layout.MdatBytes),
 	}
 	return mgr, se
 }

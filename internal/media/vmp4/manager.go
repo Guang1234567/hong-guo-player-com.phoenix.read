@@ -75,9 +75,9 @@ func (m *Manager) buildSession(ctx context.Context, src Source) (*vmp4Session, e
 		source:  src,
 		parsed:  parsed,
 		layout:  layout,
-		ftyp:    buildFtyp(),
+		ftyp:    FtypBox(),
 		moov:    moov,
-		mdatHdr: buildMdatHeader(layout.MdatBytes),
+		mdatHdr: MdatHeader(layout.MdatBytes),
 	}, nil
 }
 

@@ -31,6 +31,10 @@ func TestZZVmp4CacheMemHit(t *testing.T) {
 }
 
 func TestZZVmp4CacheDiskReadback(t *testing.T) {
+	// 磁盘缓存已停用（cache.go 中 peekSource/Put 的磁盘分支已注释），本回读用例跳过；
+	// 断言代码保留以便恢复磁盘缓存时直接启用。
+	t.Skip("disk cache disabled; memory-only LRU in effect")
+
 	dir := t.TempDir()
 
 	c1 := newVmp4Cache(dir, 1<<20)

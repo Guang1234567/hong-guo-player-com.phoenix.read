@@ -176,22 +176,29 @@ func (c *vmp4Cache) Peek(series, episode, track string, idx int) ([]byte, bool) 
 }
 
 // peekSource 同 Peek，但额外返回命中来源层级（内存 / 磁盘 / 未命中），用于来源统计。
+//
+// 磁盘缓存已停用（仅注释调用点，diskGet/diskPut/evictDisk 等代码保留以便恢复）：
+// 当前只查内存 LRU，不再回读 .bin 样本文件。
 func (c *vmp4Cache) peekSource(series, episode, track string, idx int) ([]byte, cacheSource, bool) {
 	key := c.memKey(series, episode, track, idx)
 	if data, ok := c.memGet(key); ok {
 		return data, srcMem, true
 	}
-	if data, ok := c.diskGet(c.diskPath(series, episode, track, idx)); ok {
-		c.memPut(key, data)
-		return data, srcDisk, true
-	}
+	// 磁盘缓存停用：跳过 .bin 回读，保留原分支以便恢复。
+	// if data, ok := c.diskGet(c.diskPath(series, episode, track, idx)); ok {
+	// 	c.memPut(key, data)
+	// 	return data, srcDisk, true
+	// }
 	return nil, srcMiss, false
 }
 
 // Put 直接写入样本明文（内存 LRU + 磁盘落盘）；落盘失败不阻断，内存仍保留。
+//
+// 磁盘缓存已停用：当前只写内存 LRU，不再落盘 .bin；diskPut 调用注释保留以便恢复。
 func (c *vmp4Cache) Put(series, episode, track string, idx int, data []byte) {
 	c.memPut(c.memKey(series, episode, track, idx), data)
-	_ = c.diskPut(c.diskPath(series, episode, track, idx), data)
+	// 磁盘缓存停用：跳过 .bin 落盘，保留原调用以便恢复。
+	// _ = c.diskPut(c.diskPath(series, episode, track, idx), data)
 }
 
 type diskItem struct {

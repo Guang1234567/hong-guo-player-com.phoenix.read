@@ -32,7 +32,7 @@ func NewManager(b Backend, cacheRoot string, diskMaxBytes int64) *Manager {
 	return &Manager{
 		backend:  b,
 		cache:    newVmp4Cache(cacheRoot, diskMaxBytes),
-		fetchSem: parallel.NewSemaphore(4),
+		fetchSem: parallel.NewSemaphore(1),
 		flight:   singleflight.New[clusterResult](),
 	}
 }

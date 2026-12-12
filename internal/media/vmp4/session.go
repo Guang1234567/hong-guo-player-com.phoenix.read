@@ -12,7 +12,7 @@ import (
 
 // vmp4FullBatchSamples 全量流式回吐时每批取/写的样本数；写一批刷新一批，
 // 把单批内存压在有限范围，不在内存拼装整集明文。
-const vmp4FullBatchSamples = 64
+const vmp4FullBatchSamples = 32
 
 // 阶段 4：方案 B 虚拟 MP4 会话。绑定一条流已解析的样本表、布局与三段静态字节
 // （ftyp / moov / mdat 盒头），mdat payload 的样本明文按需经阶段 3 缓存层取。

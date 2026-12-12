@@ -1,0 +1,7 @@
+# Git LFS 跟踪规则
+#
+# vff 路线运行期依赖的 ffmpeg 9.1.0 共享库体积较大（62 个 dll，约 127MB），
+# 由 Git LFS 存储；同目录的 README.md 为普通文本，不走 LFS。
+
+# Windows x64 平台 ffmpeg dll 走 LFS
+lib/ffmpeg/9.1.0/windows-x64/*.dll filter=lfs diff=lfs merge=lfs -text

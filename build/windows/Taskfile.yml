@@ -136,6 +136,13 @@ tasks:
 
   create:msix:package:
     summary: Creates an MSIX package
+    desc: |
+      注意：当前 wails3 tool msix 只把 --executable 单个 exe 打入包内，没有附带
+      外置目录的参数；vff 路线依赖的 lib/ffmpeg/9.1.0/windows-x64 共享库不会进 MSIX。
+      因此 MSIX 格式下 vff 不可用，前端会自动回退纯 Go 的 vmp4 路线。
+      默认发布格式为 NSIS（create:nsis:installer），NSIS 安装包已把整份 lib 目录
+      拷到 $INSTDIR\lib 下，vff 在 NSIS 安装态可用。若将来启用 MSIX 并需要 vff，
+      需在 makeappx 打包前把 lib 目录补进 staging 并在包清单里声明。
     deps:
       - task: build
     cmds:

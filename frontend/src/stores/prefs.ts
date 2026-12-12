@@ -1,4 +1,5 @@
 import { reactive, watch } from 'vue'
+import type { RemuxRoute } from '@/api/client'
 
 export type PlaybackMode = 'proxy' | 'direct'
 
@@ -10,6 +11,7 @@ export interface PlayerPrefs {
   autoNext: boolean
   preferredDefinition: string
   playbackMode: PlaybackMode
+  remuxRoute: RemuxRoute
 }
 
 const PREFS_KEY = 'ohg_player_prefs_v1'
@@ -23,6 +25,8 @@ const defaults: PlayerPrefs = {
   preferredDefinition: '',
   // Default: server-side ffmpeg decrypt -> plaintext stream to <video> (path 1)
   playbackMode: 'proxy',
+  // remux 路线：vff（ffmpeg 库）/ vmp4（纯 Go），默认纯 Go。
+  remuxRoute: 'vmp4',
 }
 
 function loadPrefs(): PlayerPrefs {
@@ -44,6 +48,7 @@ function loadPrefs(): PlayerPrefs {
       preferredDefinition:
         typeof parsed.preferredDefinition === 'string' ? parsed.preferredDefinition : defaults.preferredDefinition,
       playbackMode: parsed.playbackMode === 'direct' ? 'direct' : 'proxy',
+      remuxRoute: parsed.remuxRoute === 'vff' ? 'vff' : 'vmp4',
     }
   } catch {
     return { ...defaults }

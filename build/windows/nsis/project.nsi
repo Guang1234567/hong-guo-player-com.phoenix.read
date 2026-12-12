@@ -93,6 +93,11 @@ Section
     
     !insertmacro wails.files
 
+    # vff（ffmpeg 库）路线的外置共享库：随安装包放到 $INSTDIR\lib 下，
+    # 后端按 exe 同级 / 上级的 lib/ffmpeg/9.1.0/windows-x64 解析。
+    SetOutPath "$INSTDIR\lib\ffmpeg\9.1.0\windows-x64"
+    File "/r" "..\..\..\lib\ffmpeg\9.1.0\windows-x64\*"
+
     CreateShortcut "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
     CreateShortCut "$DESKTOP\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
 

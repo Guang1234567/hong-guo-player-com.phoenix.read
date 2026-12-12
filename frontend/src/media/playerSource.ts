@@ -746,7 +746,7 @@ export function createEngineAdapter(ctx: SessionContext, sourceProvider: EngineS
     /**
      * 引擎内 Blob 兜底桩（暂不启用）：proxy 的解密在后端完成，前端拿不到整集明文，
      * 无法像 direct 那样本地全量解密成干净 MP4 Blob。留待后续（例如后端一次性导出整集清 MP4）。
-     * 当前不挂到返回对象（见下方注释），上层降级链第一级被跳过，直接走第二级原生直喂 /api/stream。
+     * 当前不挂到返回对象；上层不再提供旧代理降级，失败直接上报错误。
      */
     async function fallbackToBlob(): Promise<void> {
         throw new MseSessionUnsupportedError('proxy engine-internal Blob fallback is not implemented yet', sourceProvider.mode)

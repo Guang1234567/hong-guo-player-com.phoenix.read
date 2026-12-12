@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vff"
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vmp4"
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/parallel"
 	"github.com/beilunyang/openhongguo/sdk"
@@ -55,6 +56,9 @@ type StreamOption struct {
 	// VMP4URL 是方案 B 虚拟可寻址 MP4 地址：后端按需回源解密样本，对外伪装成
 	// 完整明文渐进 MP4，原生 <video>.src 直喂即可解码并支持原生拖动进度条。
 	VMP4URL string `json:"vmp4_url,omitempty"`
+	// VFFURL 是 ffmpeg 库路线（vff）代理地址：库内解密 + 库内 remux 成 fMP4 流，
+	// 与 vmp4 并行可切换；原生 <video>.src 直喂。
+	VFFURL string `json:"vff_url,omitempty"`
 }
 
 // PlaybackInfo is returned to the frontend for one episode.
@@ -65,6 +69,7 @@ type PlaybackInfo struct {
 	ExpiresAt       int64          `json:"expires_at,omitempty"`
 	Protected       bool           `json:"protected"`
 	FFmpegAvailable bool           `json:"ffmpeg_available"`
+	VFFAvailable    bool           `json:"vff_available"`
 	DefaultToken    string         `json:"default_token,omitempty"`
 	Streams         []StreamOption `json:"streams"`
 }
@@ -127,6 +132,10 @@ type Service struct {
 	// vmp4 方案 B「虚拟可寻址 MP4」管理器：样本明文缓存、虚拟会话、回源限流与簇单飞，
 	// 内部状态全部收敛到 vmp4 子包，Service 仅作为其 Backend 适配层。
 	vmp4 *vmp4.Manager
+
+	// vff ffmpeg 库路线管理器：复用 Demuxer 长连接 + 库内 remux 成 fMP4 流，
+	// 与 vmp4 并行可切换；内部状态收敛到 vff 子包。
+	vff *vff.Manager
 }
 
 // Config configures the media proxy/decrypt service.
@@ -199,6 +208,8 @@ func NewService(cfg Config) (*Service, error) {
 	}
 
 	s.vmp4 = vmp4.NewManager(s, filepath.Join(cfg.CacheDir, "vmp4", "cache"), cfg.MaxCacheMB*1024*1024)
+	s.vff = vff.NewManager(s, vffDllDir(ffmpegPath))
+	logger.Printf("vff dll dir : %s", s.vff.DllDir())
 
 	go s.cleanupLoop()
 	return s, nil
@@ -207,6 +218,118 @@ func NewService(cfg Config) (*Service, error) {
 // FFmpegAvailable reports whether ffmpeg was found for decrypting protected episodes.
 func (s *Service) FFmpegAvailable() bool {
 	return s.ffmpegPath != ""
+}
+
+// vffDllDir 推导 ffmpeg 共享库 dll 目录。优先级：
+//
+//  1. 环境变量 HGPP_FFMPEG_DLL_DIR（调试 / 自定义布局覆盖）；
+//  2. 随程序打包的内置 lib 目录（<exe 旁 | <exe 上级 | 工作目录>/lib/ffmpeg/9.1.0/windows-x64）；
+//  3. 机器上其它 ffmpeg 发行版探测：选中的 exe 目录布局 + PATH 各目录套布局。
+//
+// 机器上可能并存多个发行版（Scoop 静态编译无 dll、mise 动态库 dll 与 exe 分处
+// .mise-bins 与 Library\bin），选中的 exe 未必带 dll，因此末档再遍历 PATH 探测；
+// 探测到 avformat-*.dll 才返回该目录，推不到返回空，由 vff 绑定回退系统搜索路径。
+func vffDllDir(ffmpegPath string) string {
+	// 显式环境变量优先覆盖（非标准布局 / 调试用）。
+	if d := strings.TrimSpace(os.Getenv("HGPP_FFMPEG_DLL_DIR")); d != "" {
+		if dirHasAVFormat(d) {
+			return d
+		}
+	}
+
+	// 内置随包 lib 目录优先：开发态 exe 在 bin/、项目根在上一级；发布态 exe 与 lib 同级。
+	for _, p := range builtinLibCandidates() {
+		if dirHasAVFormat(p) {
+			return p
+		}
+	}
+
+	var candidates []string
+	// addLayout 把某 bin 目录下常见的 dll 布局候选收入列表。
+	addLayout := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return
+		}
+		candidates = append(candidates,
+			dir,
+			filepath.Join(dir, "..", ".mise-bins"),
+			filepath.Join(filepath.Dir(dir), ".mise-bins"),
+			filepath.Join(dir, "..", "Library", "bin"),
+		)
+		// mise 布局：shim 在 <mise>/shims，真实 install 在 <mise>/installs/ffmpeg/<ver>/；
+		// dll 落 <ver>/.mise-bins，exe 落 <ver>/Library/bin。从 shim 目录反推 installs。
+		if filepath.Base(dir) == "shims" {
+			base := filepath.Dir(dir)
+			if matches, err := filepath.Glob(filepath.Join(base, "installs", "ffmpeg", "*", ".mise-bins")); err == nil {
+				candidates = append(candidates, matches...)
+			}
+			if matches, err := filepath.Glob(filepath.Join(base, "installs", "ffmpeg", "*", "Library", "bin")); err == nil {
+				candidates = append(candidates, matches...)
+			}
+		}
+	}
+
+	if ffmpegPath != "" {
+		addLayout(filepath.Dir(ffmpegPath))
+	}
+	// 兜底：遍历 PATH 中所有目录，可能另有带 dll 的 ffmpeg 发行版（如 mise shims）。
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		addLayout(dir)
+	}
+
+	seen := map[string]bool{}
+	for _, p := range candidates {
+		abs, err := filepath.Abs(p)
+		if err != nil || seen[abs] {
+			continue
+		}
+		seen[abs] = true
+		if dirHasAVFormat(abs) {
+			return abs
+		}
+	}
+	return ""
+}
+
+// vffLibRel 是随程序打包的 ffmpeg 共享库相对目录（相对 exe 所在目录或项目根）。
+// 升级 ffmpeg 大版本时，目录名与 vff 包内 avformat/avcodec/avutil 版本后缀一并核对。
+var vffLibRel = filepath.Join("lib", "ffmpeg", "9.1.0", "windows-x64")
+
+// builtinLibCandidates 收集内置 lib 目录的可能基准：exe 同级、exe 上级（bin/ 开发态）、
+// 当前工作目录（从项目根直接运行时）。
+func builtinLibCandidates() []string {
+	var out []string
+	add := func(base string) {
+		base = strings.TrimSpace(base)
+		if base == "" {
+			return
+		}
+		out = append(out, filepath.Join(base, vffLibRel))
+	}
+	if exe, err := os.Executable(); err == nil {
+		add(filepath.Dir(exe))
+		add(filepath.Dir(filepath.Dir(exe)))
+	}
+	if wd, err := os.Getwd(); err == nil {
+		add(wd)
+	}
+	return out
+}
+
+// dirHasAVFormat 判断目录内是否存在 avformat-*.dll（作为 ffmpeg dll 目录的判据）。
+func dirHasAVFormat(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, "avformat-") && strings.HasSuffix(name, ".dll") {
+			return true
+		}
+	}
+	return false
 }
 
 // CacheStats returns current cached file count and total bytes.
@@ -236,6 +359,9 @@ func (s *Service) ClearCache() error {
 	if s.vmp4 != nil {
 		s.vmp4.ClearCache()
 		_ = os.RemoveAll(filepath.Join(s.cacheDir, "vmp4", "cache"))
+	}
+	if s.vff != nil {
+		s.vff.CloseAll()
 	}
 
 	entries, err := os.ReadDir(s.cacheDir)
@@ -319,6 +445,8 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID, se
 
 	options := make([]StreamOption, 0, len(usable))
 	entries := make([]*streamEntry, 0, len(usable))
+	// vff 库绑定就绪才下发 vff_url；不可用时前端回退 vmp4 纯 Go 路线。
+	vffOk := s.vff != nil && s.vff.Available()
 	for _, st := range usable {
 		tok := randomToken()
 		def := st.Definition
@@ -348,8 +476,12 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID, se
 		}
 		entries = append(entries, entry)
 		vmp4URL := ""
+		vffURL := ""
 		if pb.AudioURL == "" {
 			vmp4URL = "/api/vmp4/play/" + tok
+			if vffOk {
+				vffURL = "/api/vff/play/" + tok
+			}
 		}
 		options = append(options, StreamOption{
 			Token:          tok,
@@ -371,6 +503,7 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID, se
 			DownloadURL:    "/api/stream/" + tok + "?download=1",
 			MSEURL:         "/api/mse/" + tok,
 			VMP4URL:        vmp4URL,
+			VFFURL:         vffURL,
 		})
 	}
 
@@ -388,6 +521,7 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID, se
 		ExpiresAt:       pb.ExpiresAt,
 		Protected:       pb.Protected,
 		FFmpegAvailable: s.FFmpegAvailable(),
+		VFFAvailable:     vffOk,
 		DefaultToken:    defaultToken,
 		Streams:         options,
 	}
@@ -1328,6 +1462,9 @@ func (s *Service) cleanupLoop() {
 		if s.vmp4 != nil {
 			s.vmp4.EvictDisk()
 			s.vmp4.PruneSessions()
+		}
+		if s.vff != nil {
+			s.vff.PruneIdle()
 		}
 	}
 }

@@ -28,6 +28,8 @@ export interface PlaybackSnapshot {
   paused: boolean
   /** 续播位置（秒）。 */
   position: number
+  /** 整集重载（切路线/清晰度/模式）场景：暂停意图以父组件最新 prop 为准，规避时序错位。 */
+  fromReload?: boolean
 }
 
 /** 播放器对外暴露的粗粒度状态，供 UI 直接映射控件。 */

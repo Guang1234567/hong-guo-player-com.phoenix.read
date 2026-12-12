@@ -41,6 +41,7 @@ hong-guo-player-com.phoenix.read/
 │   ├── api/                    # HTTP 业务接口（目录/搜索/详情/播放/弹幕/榜单…）
 │   └── media/                  # 流媒体与图片代理、本地缓存、HEIC/FFmpeg 处理
 ├── third_party/openhongguo/    # 协议 SDK（本地 vendored）
+├── lib/ffmpeg/                 # vff 路线运行期 ffmpeg 9.1.0 共享库 dll（Git LFS 管理）
 └── frontend/                   # Vue3 + Vite 前端（迁移自 openhongguo-web）
     ├── src/
     ├── package.json
@@ -59,7 +60,22 @@ hong-guo-player-com.phoenix.read/
 - Go **1.26+**（wails/v3 v3.0.0 要求）
 - Node.js **20+** 与 npm
 - [Wails3 CLI](https://wails.io/)：`wails3 version` 可正常执行
+- [Git LFS](https://git-lfs.com/)：仓库内 `lib/ffmpeg/...` 下的 ffmpeg 共享库 dll 由 LFS 管理，克隆前需安装（详见下方「克隆须知」）
 - Windows 桌面运行时：WebView2（Win11 自带；旧版本可通过 NSIS 引导包安装）
+
+## 克隆须知（Git LFS）
+
+`lib/ffmpeg/9.1.0/windows-x64/` 下的 ffmpeg 共享库 dll（62 个，约 127MB）由 **Git LFS** 存储，git 仓库里只保存对应的 LFS 指针文本，真实二进制不进普通历史。
+
+- 克隆前请先在本机安装 [Git LFS](https://git-lfs.com/)，并执行一次 `git lfs install` 装好全局钩子。
+- 安装完成后正常 `git clone`，LFS 会在检出（smudge）时自动还原出真实 dll，无需额外操作。
+- 如果克隆后该目录下的 `*.dll` 打开仍是指针文本（首行为 `version https://git-lfs.github.com/spec/v1`），在仓库根目录执行一次即可拉取真实文件：
+
+  ```bash
+  git lfs pull
+  ```
+
+- GitHub 等主流远端平台默认支持 LFS 存储；若使用自建 Git 服务，需先在服务端开启 LFS 支持，否则 dll 无法上传 / 还原。
 
 ## 快速开始
 

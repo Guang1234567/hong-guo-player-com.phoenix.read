@@ -14,6 +14,7 @@ import {
   type Danmaku,
   streamPlayable,
   streamNeedsFFmpeg,
+  type RemuxRoute,
 } from '@/api/client'
 import { libraryStore } from '@/stores/history'
 import { prefsStore, type PlaybackMode } from '@/stores/prefs'
@@ -74,6 +75,8 @@ const playbackRate = computed({
   },
 })
 const resumeSeconds = ref(0)
+// 整集重载（切路线 / 清晰度 / 播放模式）前是否暂停：装载新会话时保持暂停；切集时重置。
+const resumePaused = ref(false)
 const playMode = ref<'direct' | 'proxy'>(prefsStore.playbackMode)
 
 const playerRef = ref<InstanceType<typeof SeamlessPlayer> | null>(null)
@@ -161,6 +164,22 @@ const ffmpegOk = computed(() => runtimeStore.value.ffmpegAvailable !== false)
 const currentNeedsFFmpeg = computed(() => streamNeedsFFmpeg(activeStream.value))
 // 可走 vmp4 后端写盘下载的流（不依赖服务端 ffmpeg）
 const canDownloadVMP4 = computed(() => !!activeStream.value?.vmp4_url)
+// 当前流同时具备 vff / vmp4 两条 remux 直喂路线时，才显示路线切换入口。
+const canSwitchRemux = computed(
+  () => !!activeStream.value?.vff_url && !!activeStream.value?.vmp4_url,
+)
+
+// 切换 remux 路线（vff ffmpeg 库 / vmp4 纯 Go）：写入偏好后重建当前集，保留播放位置。
+function switchRemuxRoute(route: RemuxRoute) {
+  if (prefsStore.remuxRoute === route) return
+  prefsStore.remuxRoute = route
+  if (currentEpisode.value) {
+    const pausedNow = playerRef.value?.isPaused() ?? false
+    resumeSeconds.value = playerRef.value?.getCurrentTime() || 0
+    resumePaused.value = pausedNow
+    selectEpisode(currentEpisode.value, true)
+  }
+}
 // 下载按钮禁用：vmp4 流不看 ffmpeg；旧链路流在 ffmpeg 不可用且需要时禁用
 const downloadDisabled = computed(() => !canDownloadVMP4.value && !ffmpegOk.value && currentNeedsFFmpeg.value)
 
@@ -267,6 +286,9 @@ async function loadSeries(id: string) {
 async function selectEpisode(ep: Episode, refresh = false) {
   const preloaded = !refresh && nextPlayback.value?.episode_id === ep.id ? nextPlayback.value : null
 
+  // 切集（refresh=false）自动播放；同集重载（切路线 / 模式，refresh=true）保留切换前暂停状态。
+  if (!refresh) resumePaused.value = false
+
   currentEpisode.value = ep
   const idx = episodes.value.findIndex((x) => x.id === ep.id)
   if (idx >= 0) {
@@ -361,6 +383,7 @@ function switchQuality(token: string) {
     prefsStore.preferredDefinition = st.definition
   }
   resumeSeconds.value = playerRef.value?.getCurrentTime() || 0
+  resumePaused.value = playerRef.value?.isPaused() ?? false
   selectedToken.value = token
 }
 
@@ -375,6 +398,7 @@ function switchPlaybackMode(mode: PlaybackMode) {
   // 播放器 / 流尚未就绪：回退到整集重载链路。
   if (currentEpisode.value) {
     resumeSeconds.value = playerRef.value?.getCurrentTime() || 0
+    resumePaused.value = playerRef.value?.isPaused() ?? false
     selectEpisode(currentEpisode.value, true)
   }
 }
@@ -477,6 +501,7 @@ onBeforeUnmount(() => {
             :play-loading="playLoading"
             :play-error="playError"
             :resume-seconds="resumeSeconds"
+            :resume-paused="resumePaused"
             :duration-hint="playback?.duration_seconds || currentEpisode?.duration_seconds || 0"
             @prev="goPrev"
             @next="goNext"
@@ -557,6 +582,19 @@ onBeforeUnmount(() => {
               >
                 <option value="proxy">后端代理</option>
                 <option value="direct">前端直连</option>
+              </select>
+
+              <!-- remux 路线切换：vff（ffmpeg 库）/ vmp4（纯 Go）；仅两条路线都具备时显示。 -->
+              <select
+                v-if="canSwitchRemux"
+                class="ctrl-select"
+                aria-label="解码路线"
+                :value="prefsStore.remuxRoute"
+                title="vff：ffmpeg 库内解密重封装；vmp4：纯 Go 按需解密"
+                @change="switchRemuxRoute(($event.target as HTMLSelectElement).value as RemuxRoute)"
+              >
+                <option value="vff">ffmpeg 库</option>
+                <option value="vmp4">纯 Go</option>
               </select>
 
               <button

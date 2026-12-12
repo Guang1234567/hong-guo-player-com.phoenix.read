@@ -155,6 +155,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	// 方案 B 虚拟可寻址 MP4：原生 <video>.src 直喂，按需 Range 回源解密。
 	mux.HandleFunc("GET /api/vmp4/play/{token}", s.handleVMP4Play)
 	mux.HandleFunc("GET /api/vmp4/download/{token}", s.handleVMP4Download)
+	// vff ffmpeg 库路线：库内解密 + 库内 remux 成 fMP4 流，与 vmp4 并行可切换。
+	mux.HandleFunc("GET /api/vff/play/{token}", s.handleVFFPlay)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -772,6 +774,10 @@ func (s *Server) handleVMP4Play(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleVMP4Download(w http.ResponseWriter, r *http.Request) {
 	s.media.ServeVMP4Download(w, r, r.PathValue("token"))
+}
+
+func (s *Server) handleVFFPlay(w http.ResponseWriter, r *http.Request) {
+	s.media.ServeVFFPlay(w, r, r.PathValue("token"))
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {

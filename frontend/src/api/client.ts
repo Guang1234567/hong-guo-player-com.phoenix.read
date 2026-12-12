@@ -256,6 +256,8 @@ export interface StreamOption {
   mse_url?: string
   /** 方案 B 虚拟可寻址 MP4：后端按需回源解密，原生 <video>.src 直喂，支持原生 Range 拖动。 */
   vmp4_url?: string
+  /** vff（ffmpeg 库）路线：库内解密 + 库内 remux 成 fMP4，原生 <video>.src 直喂；与 vmp4 并行可切换。 */
+  vff_url?: string
 }
 
 export interface PlaybackInfo {
@@ -265,6 +267,8 @@ export interface PlaybackInfo {
   expires_at?: number
   protected: boolean
   ffmpeg_available: boolean
+  /** vff 库绑定是否就绪（dll 可加载）；false/缺省时前端只走 vmp4。 */
+  vff_available?: boolean
   default_token?: string
   streams: StreamOption[]
 }
@@ -472,6 +476,31 @@ export function streamPlayable(stream: StreamOption | null | undefined): boolean
 export function streamNeedsFFmpeg(stream: StreamOption | null | undefined): boolean {
   if (!stream) return false
   return (stream.protected && !!stream.key_hex) || !!stream.audio_url
+}
+
+/** remux 后端路线偏好：vff 走 ffmpeg 库，vmp4 走纯 Go；缺另一路线时回退。默认纯 Go。 */
+export type RemuxRoute = 'vff' | 'vmp4'
+
+export interface RemuxPick {
+  route: 'vff' | 'vmp4'
+  url: string
+}
+
+/**
+ * 在两条后端 remux 直喂路线间选一条。两条都是原生 <video>.src 直喂：vff 走 ffmpeg 库
+ * （libavformat/libavcodec），vmp4 走纯 Go。偏好 vff 但该流无 vff_url 时回退 vmp4，反之亦然。
+ */
+export function pickRemuxRoute(
+  stream: StreamOption | null | undefined,
+  pref: RemuxRoute,
+): RemuxPick | null {
+  if (!stream) return null
+  const hasVff = !!stream.vff_url
+  const hasVmp4 = !!stream.vmp4_url
+  if (!hasVff && !hasVmp4) return null
+  if (pref === 'vff' && hasVff) return { route: 'vff', url: stream.vff_url! }
+  if (hasVmp4) return { route: 'vmp4', url: stream.vmp4_url! }
+  return { route: 'vff', url: stream.vff_url! }
 }
 
 export function proxyImg(url?: string): string {

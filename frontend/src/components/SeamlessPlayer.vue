@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import type { Episode, StreamOption, Danmaku } from '@/api/client'
-import { formatDuration, toMediaUrl } from '@/api/client'
+import { formatDuration, toMediaUrl, pickRemuxRoute } from '@/api/client'
 import { prefsStore } from '@/stores/prefs'
 import { runtimeStore } from '@/stores/runtime'
 import { createPlayer } from '@/media/playerFactory'
@@ -42,6 +42,9 @@ const props = defineProps<{
   playLoading: boolean
   playError: string
   resumeSeconds: number
+  // 整集重载（切路线 / 切清晰度 / 切播放模式）前是否处于暂停：装载新会话时保持暂停，
+  // 不自动起播。切集选集时由视图层重置为 false。
+  resumePaused?: boolean
   durationHint?: number
 }>()
 
@@ -70,6 +73,8 @@ const slotToken = ref<[string, string]>(['', ''])
 const slotPlayer: [BasePlayerSession | null, BasePlayerSession | null] = [null, null]
 const slotMode: [PlayerMode | null, PlayerMode | null] = [null, null]
 const slotLoadGen: [number, number] = [0, 0]
+// 每个槽位装载时的自动播放意图：false 表示装载后保持暂停，loadedmetadata 就绪时不得自动 play。
+const slotAutoplay: [boolean, boolean] = [false, false]
 const preloadReady = ref(false)
 const preloadRequestedFor = ref('')
 
@@ -106,7 +111,6 @@ let toastTimer: ReturnType<typeof setTimeout> | null = null
 let clickTimer: ReturnType<typeof setTimeout> | null = null
 let holdRightTimer: ReturnType<typeof setTimeout> | null = null
 let wheelResetTimer: ReturnType<typeof setTimeout> | null = null
-let bufferingWatchdog: ReturnType<typeof setTimeout> | null = null
 let wheelAccum = 0
 let wheelCooldownUntil = 0
 let pendingResumeSec = 0
@@ -114,10 +118,6 @@ let lastTouchTapAt = 0
 let touchStartY = 0
 let touchStartX = 0
 let touchMoved = false
-// 缓冲饥饿看门狗：进入播放后若长时间回不到 playing，自动降级，避免永久转圈
-const BUFFER_WATCHDOG_MS = 9000
-let recovering = false
-let hasPlayedOnce = false
 
 const hasPrev = computed(() => {
   if (!props.currentEpisode) return false
@@ -202,7 +202,6 @@ function destroyPlayer(slot: 0 | 1) {
 
 function clearSlot(slot: 0 | 1) {
   slotLoadGen[slot]++
-  disarmBufferingWatchdog()
   destroyPlayer(slot)
   slotSrc.value[slot] = ''
   slotToken.value[slot] = ''
@@ -230,18 +229,14 @@ function wirePlayerEvents(slot: 0 | 1, player: BasePlayerSession, gen: number) {
     switch (status) {
       case 'buffering':
         isBuffering.value = true
-        if (hasPlayedOnce) armBufferingWatchdog()
         break
       case 'ready':
         isBuffering.value = false
-        disarmBufferingWatchdog()
         break
       case 'playing':
-        hasPlayedOnce = true
         isPlaying.value = true
         isBuffering.value = false
         streamError.value = ''
-        disarmBufferingWatchdog()
         showHud(true)
         break
       case 'paused':
@@ -292,7 +287,11 @@ function wirePlayerEvents(slot: 0 | 1, player: BasePlayerSession, gen: number) {
   })
 
   player.on('fatal', () => {
-    if (slotLoadGen[slot] === gen) void recoverFromBuffering()
+    if (slotLoadGen[slot] !== gen) return
+    isBuffering.value = false
+    if (!props.playError && slotSrc.value[slot]) {
+      streamError.value = '视频流加载失败，请点击重新解析'
+    }
   })
 }
 
@@ -305,8 +304,12 @@ async function loadIntoSlot(
   const el = videoRefs.value[slot]
   if (!el) return
   const startSec = snapshot.position
-  const autoplay = !snapshot.paused
+  // 整集重载场景以父组件最新暂停 prop 为准（watch 回调与 prop 更新可能有时序错位）；
+  // 热切换 / 预载槽仍用快照里的暂停态。
+  const paused = snapshot.fromReload ? props.resumePaused ?? snapshot.paused : snapshot.paused
+  const autoplay = !paused
   const gen = ++slotLoadGen[slot]
+  slotAutoplay[slot] = autoplay
   destroyPlayer(slot)
   slotToken.value[slot] = stream.token
 
@@ -319,19 +322,28 @@ async function loadIntoSlot(
 
   // 方案 B：虚拟可寻址 MP4，原生 <video>.src 直喂；后端按需回源解密样本，不建 MSE，
   // 浏览器按渐进 MP4 发字节 Range，原生拖动进度条。显式切换引擎时不接管，仍走工厂链路。
-  if (!forceMode && stream.vmp4_url && !stream.audio_url) {
+  // remux 路线在 vff（ffmpeg 库）/ vmp4（纯 Go）间按偏好选择，缺路线自动回退。
+  const remux = pickRemuxRoute(stream, prefsStore.remuxRoute)
+  if (!forceMode && remux && !stream.audio_url) {
     const resume = startSec > 2 ? startSec : 0
+    // 时间戳模型不同，续播位置只能记一遍，避免 offset 与元素本地时间叠加翻倍：
+    //  - vff：库内 remux 用 default_base_moof，seek 后首 moof 为 base、本地时间从近 0 重排，
+    //    全局位置靠 streamOffsetSec 补偿，不再拨元素 currentTime；
+    //  - vmp4：保留全局原始 pts，元素本地 currentTime 即全局秒，offset 置 0，metadata 后拨到 resume。
+    const isVff = remux.route === 'vff'
     el.preload = 'auto'
     el.addEventListener('loadedmetadata', function onMeta() {
       el.removeEventListener('loadedmetadata', onMeta)
-      if (resume > 0 && Number.isFinite(el.duration)) el.currentTime = resume
+      if (!isVff && resume > 0 && Number.isFinite(el.duration)) el.currentTime = resume
     })
-    el.src = toMediaUrl(stream.vmp4_url)
+    // 把续播秒数随 URL 带给后端（vff 按时间戳 seek 到该秒附近关键帧）；
+    // vmp4 忽略该 query，仍由浏览器 metadata 后 currentTime 发起 Range。
+    el.src = toMediaUrl(buildSeekURL(remux.url, resume))
     el.load()
-    slotSrc.value[slot] = `vmp4://${stream.token}`
+    slotSrc.value[slot] = `${remux.route}://${stream.token}`
     slotMode[slot] = null
     if (slot === activeSlot.value) {
-      streamOffsetSec.value = resume
+      streamOffsetSec.value = isVff ? resume : 0
       currentTime.value = resume
       bufferedEnd.value = resume
       duration.value = props.durationHint || props.currentEpisode?.duration_seconds || 0
@@ -380,30 +392,13 @@ async function loadIntoSlot(
         return
       }
       destroyPlayer(slot)
-      // 引擎初始化失败（编码不支持 / CORS 等），落到原生标签直喂兜底
     }
   }
 
-  // Fallback path: Server streaming proxy (/api/stream/{token})，原生 <video>.src 直喂
-  const rawUrl = startSec > 2 ? buildSeekURL(stream.play_url, startSec) : stream.play_url
-  const playUrl = toMediaUrl(rawUrl)
-  slotSrc.value[slot] = rawUrl
+  // 引擎初始化失败（编码不支持 / CORS 等）：不回退旧代理，直接标记错误。
   if (slot === activeSlot.value) {
-    streamOffsetSec.value = startSec > 2 ? startSec : 0
-    currentTime.value = startSec > 2 ? startSec : 0
-    bufferedEnd.value = currentTime.value
-    emit('mode-change', 'proxy')
-  }
-  el.preload = 'auto'
-  el.src = playUrl
-  el.load()
-  if (slot === activeSlot.value) {
-    applyAudioPrefs(el)
-    if (autoplay) {
-      el.play().catch(() => {})
-    } else {
-      isPlaying.value = false
-    }
+    isBuffering.value = false
+    if (!props.playError) streamError.value = '视频流加载失败，请点击重新解析'
   }
 }
 
@@ -412,8 +407,6 @@ watch(
   () => props.activeStream,
   (stream) => {
     streamError.value = ''
-    hasPlayedOnce = false
-    disarmBufferingWatchdog()
     if (!stream) {
       clearSlot(0)
       clearSlot(1)
@@ -468,7 +461,7 @@ watch(
     preloadReady.value = false
     clearSlot(other)
 
-    void loadIntoSlot(activeSlot.value, stream, { paused: false, position: resumeAt })
+    void loadIntoSlot(activeSlot.value, stream, { paused: !!props.resumePaused, position: resumeAt, fromReload: true })
   },
   { immediate: true },
 )
@@ -538,6 +531,14 @@ function onLoadedMetadata(slot: 0 | 1) {
     el.currentTime = Math.max(0, pendingResumeSec - streamOffsetSec.value)
   }
   pendingResumeSec = 0
+  if (!slotAutoplay[slot]) {
+    // 装载意图为暂停（切路线/续播保持暂停）：就绪后不自动 play，停在首帧。
+    if (slot === activeSlot.value) {
+      isPlaying.value = false
+      isBuffering.value = false
+    }
+    return
+  }
   el.play().catch(() => {
     // Mobile/iOS browsers block unmuted autoplay without a direct user gesture:
     // stop spinner and show play button so one tap starts playback cleanly.
@@ -553,7 +554,6 @@ function onCanPlay(slot: 0 | 1) {
   if (slot === activeSlot.value) {
     if (slotPlayer[slot]) return // 状态由播放器 ready 事件驱动
     isBuffering.value = false
-    disarmBufferingWatchdog()
     const el = videoRefs.value[slot]
     if (el && Number.isFinite(el.duration) && el.duration > 0) {
       duration.value = Math.max(duration.value, streamOffsetSec.value + el.duration)
@@ -566,17 +566,13 @@ function onCanPlay(slot: 0 | 1) {
 function onWaiting(slot: 0 | 1) {
   if (slot !== activeSlot.value || slotPlayer[slot]) return
   isBuffering.value = true
-  // 仅在已经播起来之后触发看门狗，避免首屏解析慢网被误降级
-  if (hasPlayedOnce) armBufferingWatchdog()
 }
 
 function onPlaying(slot: 0 | 1) {
   if (slot !== activeSlot.value || slotPlayer[slot]) return
-  hasPlayedOnce = true
   isPlaying.value = true
   isBuffering.value = false
   streamError.value = ''
-  disarmBufferingWatchdog()
   showHud(true)
 }
 
@@ -629,119 +625,9 @@ function onError(slot: 0 | 1) {
     preloadReady.value = false
     return
   }
-  const player = slotPlayer[slot]
-  if (player && !player.isBlobMode && player.fallbackToBlob) {
-    const gen = slotLoadGen[slot]
-    const resumeAt = currentTime.value > 2 ? currentTime.value : 0
-    isBuffering.value = true
-    streamError.value = ''
-    void player
-      .fallbackToBlob(resumeAt)
-      .then(() => {
-        if (slotLoadGen[slot] !== gen) return
-        const el = videoRefs.value[slot]
-        if (el) {
-          applyAudioPrefs(el)
-          el.play().catch(() => {
-            isBuffering.value = false
-            isPlaying.value = false
-            showHud(false)
-          })
-        }
-      })
-      .catch(() => {
-        if (slotLoadGen[slot] !== gen) return
-        isBuffering.value = false
-        if (!props.playError && slotSrc.value[slot]) {
-          streamError.value = '视频流加载失败，请点击重新解析'
-        }
-      })
-    return
-  }
   isBuffering.value = false
   if (!props.playError && slotSrc.value[slot]) {
     streamError.value = '视频流加载失败，请点击重新解析'
-  }
-}
-
-function armBufferingWatchdog() {
-  // 【测试期关闭】缓冲看门狗暂不 arm，避免 9s 后自动降级打断 proxy 回跳竞态复测；
-  // 恢复时把定时器逻辑放回即可（fatal 事件触发的 recoverFromBuffering 不受影响）。
-  disarmBufferingWatchdog()
-}
-
-function disarmBufferingWatchdog() {
-  if (bufferingWatchdog) {
-    clearTimeout(bufferingWatchdog)
-    bufferingWatchdog = null
-  }
-}
-
-/** 服务端代理兜底：交给后端解密流（/api/stream/{token}）。 */
-function loadProxyFallback(slot: 0 | 1, stream: StreamOption, startSec: number) {
-  const el = videoRefs.value[slot]
-  if (!el) return
-  destroyPlayer(slot)
-  const rawUrl = startSec > 2 ? buildSeekURL(stream.play_url, startSec) : stream.play_url
-  const playUrl = toMediaUrl(rawUrl)
-  slotSrc.value[slot] = rawUrl
-  if (slot === activeSlot.value) {
-    streamOffsetSec.value = startSec > 2 ? startSec : 0
-    currentTime.value = startSec > 2 ? startSec : 0
-    bufferedEnd.value = currentTime.value
-    emit('mode-change', 'proxy')
-  }
-  el.preload = 'auto'
-  el.src = playUrl
-  el.load()
-  applyAudioPrefs(el)
-  el.play().catch(() => {
-    if (slot === activeSlot.value) {
-      isBuffering.value = false
-      isPlaying.value = false
-      showHud(false)
-    }
-  })
-}
-
-/**
- * 缓冲恢复：直连 MSE 连续失败 / 长时间饥饿时，按「本地全量 Blob 解密 → 服务端代理流」顺序降级，
- * 两级都失败才报错，避免一直卡在“正在流式解密缓冲…”。
- */
-async function recoverFromBuffering() {
-  if (recovering) return
-  const stream = props.activeStream
-  const slot = activeSlot.value
-  const el = videoRefs.value[slot]
-  if (!stream || !el || props.playError) return
-  recovering = true
-  const gen = slotLoadGen[slot]
-  const resumeAt = currentTime.value > 2 ? currentTime.value : 0
-  const session = slotPlayer[slot]
-
-  try {
-    // 第一级：MSE 直连 → 本地全量下载并原地解密成干净 MP4 Blob（不依赖服务端 ffmpeg）
-    if (session && !session.isBlobMode && session.fallbackToBlob) {
-      try {
-        await session.fallbackToBlob(resumeAt)
-        if (slotLoadGen[slot] !== gen) return
-        applyAudioPrefs(el)
-        el.play().catch(() => {})
-        return
-      } catch {
-        // 全量 Blob 不可用（文件过大 / 解密失败），继续第二级
-      }
-    }
-    // 第二级：服务端代理解密流
-    if (slotLoadGen[slot] === gen) {
-      loadProxyFallback(slot, stream, resumeAt)
-    }
-  } catch {
-    if (!props.playError && slotSrc.value[slot]) {
-      streamError.value = '视频流加载失败，请点击重新解析'
-    }
-  } finally {
-    recovering = false
   }
 }
 
@@ -919,6 +805,7 @@ function onProgressPointerMove(e: PointerEvent) {
 }
 
 function buildSeekURL(baseUrl: string, startSec: number): string {
+  if (!startSec || startSec <= 0) return baseUrl
   const sep = baseUrl.includes('?') ? '&' : '?'
   return `${baseUrl}${sep}start=${startSec.toFixed(1)}`
 }
@@ -980,17 +867,34 @@ function seekTo(targetSec: number) {
     return
   }
 
-  // Fallback to server-side fast input seek (?start=N) for server-proxied streams
+  // 非原生可寻址时，仅对 remux 路线（vff/vmp4）重连同路线直喂连接；不回退旧代理 play_url。
+  const curSrc = slotSrc.value[activeSlot.value]
+  const remuxRoute = /^(vff|vmp4):\/\//.exec(curSrc)?.[1] ?? null
+
+  let nextRaw: string | null = null
+  if (remuxRoute === 'vff' && stream.vff_url) {
+    // vff：库内时间戳重排、本地从近 0 起，重连按 ?start=clamped 时间戳 seek，offset 记 clamped。
+    nextRaw = clamped > 0.5 ? buildSeekURL(stream.vff_url, clamped) : stream.vff_url
+    streamOffsetSec.value = clamped
+  } else if (remuxRoute === 'vmp4' && stream.vmp4_url) {
+    // vmp4：保留全局 pts，offset 置 0；位置由元素 currentTime 表达。
+    nextRaw = stream.vmp4_url
+    streamOffsetSec.value = 0
+    el.addEventListener('loadedmetadata', function onMeta() {
+      el.removeEventListener('loadedmetadata', onMeta)
+      if (Number.isFinite(el.duration)) el.currentTime = clamped
+    })
+  }
+  if (!nextRaw) return
+
   const wasPaused = el.paused
-  // 回退到原生标签直喂前，先销毁当前播放器实例，避免后台继续拉流
+  // 重建前先销毁当前播放器实例，避免后台继续拉流
   destroyPlayer(activeSlot.value)
-  streamOffsetSec.value = clamped
   currentTime.value = clamped
   bufferedEnd.value = clamped
   isBuffering.value = true
-  const nextRaw = clamped > 0.5 ? buildSeekURL(stream.play_url, clamped) : stream.play_url
   const nextUrl = toMediaUrl(nextRaw)
-  slotSrc.value[activeSlot.value] = nextRaw
+  slotSrc.value[activeSlot.value] = `${remuxRoute}://${stream.token}`
   el.src = nextUrl
   el.load()
   if (!wasPaused) {
@@ -1253,6 +1157,12 @@ function currentMode(): PlayerMode | null {
   return slotMode[activeSlot.value]
 }
 
+/** 激活媒体是否处于暂停；无原生元素时以内部播放状态为准。 */
+function isPaused(): boolean {
+  const el = activeVideo()
+  return el ? el.paused : !isPlaying.value
+}
+
 /**
  * 动态切换播放引擎（direct ↔ proxy）。两类引擎互斥：切换前先 dispose 旧实例释放资源，
  * 再按指定引擎重建，并从当前播放位置续播。
@@ -1272,10 +1182,8 @@ function switchEngine(mode: PlayerMode): void {
     prefsStore.playbackMode = 'direct'
   }
 
-  // 清掉上一轮的错误态 / 播放标记 / 看门狗，避免残留遮罩或饥饿降级
+  // 清掉上一轮的错误态，避免残留遮罩
   streamError.value = ''
-  hasPlayedOnce = false
-  disarmBufferingWatchdog()
   isBuffering.value = true
   // 长按 2x 是临时态，切引擎时归位到正常倍速；画中画随旧会话退出，避免绑定悬在重建流上。
   resetHoldSpeed()
@@ -1298,7 +1206,7 @@ function switchEngine(mode: PlayerMode): void {
   void loadIntoSlot(slot, stream, snapshot, target)
 }
 
-defineExpose({ getCurrentTime, currentMode, switchEngine })
+defineExpose({ getCurrentTime, currentMode, switchEngine, isPaused })
 
 function resetHoldSpeed() {
   if (holdRightTimer) {
@@ -1333,7 +1241,6 @@ onBeforeUnmount(() => {
   if (clickTimer) clearTimeout(clickTimer)
   if (holdRightTimer) clearTimeout(holdRightTimer)
   if (wheelResetTimer) clearTimeout(wheelResetTimer)
-  disarmBufferingWatchdog()
   document.removeEventListener('fullscreenchange', onFullscreenChange)
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('keyup', onKeyup)

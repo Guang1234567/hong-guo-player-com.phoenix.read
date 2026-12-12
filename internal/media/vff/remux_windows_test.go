@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/ffmpeg_binding"
 )
 
 // TestRemuxLocalMP4 阶段 3 通路冒烟：打开本机明文 mp4，经库内 muxer 重封装成
@@ -17,7 +19,7 @@ func TestRemuxLocalMP4(t *testing.T) {
 	if dllDir == "" {
 		dllDir = `D:\Applications\mise\installs\ffmpeg\9.1.0\.mise-bins`
 	}
-	if _, err := os.Stat(filepath.Join(dllDir, avformatDLL)); err != nil {
+	if _, err := os.Stat(filepath.Join(dllDir, binding.AvformatDLL)); err != nil {
 		t.Skipf("ffmpeg dll not found in %s", dllDir)
 	}
 
@@ -26,7 +28,7 @@ func TestRemuxLocalMP4(t *testing.T) {
 		t.Skip("no local mp4 sample")
 	}
 
-	dem, err := OpenDemuxer(dllDir, mp4, OpenConfig{})
+	dem, err := binding.OpenDemuxer(dllDir, mp4, binding.OpenConfig{})
 	if err != nil {
 		t.Fatalf("open demuxer: %v", err)
 	}

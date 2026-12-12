@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/ffmpeg_binding"
 )
 
 // ServeSource vff play 入口（方案甲）：每条请求新建一条 Demuxer，库内解密 + 库内
@@ -49,7 +51,7 @@ func (m *Manager) ServeSource(w http.ResponseWriter, r *http.Request, src Source
 		}
 	case rng.valid && rng.lo > 0:
 		if a, ok := se.Anchors().lookupEntry(int64(rng.lo)); ok && a.ptsUs >= 0 {
-			seekSec := float64(a.ptsUs) / avTimeBase
+			seekSec := float64(a.ptsUs) / binding.TimeBase
 			if err := se.SeekSeconds(seekSec); err != nil {
 				m.backend.Logf("vff seekTime episode=%s sec=%.2f srcPos=%d: %v (fallback to current position)",
 					src.EpisodeID, seekSec, a.srcPos, err)
@@ -75,7 +77,7 @@ func (m *Manager) ServeSource(w http.ResponseWriter, r *http.Request, src Source
 	// 设好，首次 Write 前生效。NewMuxer 失败分支尚未写 body，可正常回 502。
 	m.backend.Logf("vff remux start episode=%s %s", src.EpisodeID, time.Since(start).Round(time.Millisecond))
 
-	if err := se.WithDemuxer(func(dem *Demuxer) error { return RemuxAndClose(dem, mux) }); err != nil {
+	if err := se.WithDemuxer(func(dem *binding.Demuxer) error { return RemuxAndClose(dem, mux) }); err != nil {
 		if mux.OutPos() == 0 {
 			// 首包前失败：响应体尚未写出，状态码还能改，回 502 让前端收到明确错误。
 			m.backend.Logf("vff remux failed episode=%s: %v (502, no body)", src.EpisodeID, err)

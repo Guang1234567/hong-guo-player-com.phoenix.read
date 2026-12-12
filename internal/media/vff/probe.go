@@ -1,6 +1,10 @@
 package vff
 
-import "io"
+import (
+	"io"
+
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/ffmpeg_binding"
+)
 
 // StreamStat 单条轨的读包统计（阶段 0 spike 用，验证绑定与布局读数正确）。
 type StreamStat struct {
@@ -20,21 +24,21 @@ type ProbeReport struct {
 // Probe 打开 path 读取至多 maxPackets 个包（<=0 表示读到 EOF），汇总统计。
 // 用于阶段 0 验证 dll 绑定、符号解析与 AVPacket 字段偏移是否正确。
 func Probe(dllDir, path string, maxPackets int) (*ProbeReport, error) {
-	b, err := loadBinding(dllDir)
+	b, err := binding.Load(dllDir)
 	if err != nil {
 		return nil, err
 	}
-	if !b.available() {
-		return nil, errUnsupported
+	if !b.Available() {
+		return nil, binding.ErrUnsupported
 	}
 
-	dem, err := OpenDemuxer(dllDir, path, OpenConfig{})
+	dem, err := binding.OpenDemuxer(dllDir, path, binding.OpenConfig{})
 	if err != nil {
 		return nil, err
 	}
 	defer dem.Close()
 
-	rep := &ProbeReport{Version: b.version(), Streams: map[int]*StreamStat{}}
+	rep := &ProbeReport{Version: b.Version(), Streams: map[int]*StreamStat{}}
 	if maxPackets <= 0 {
 		maxPackets = 1 << 30
 	}
@@ -59,7 +63,7 @@ func Probe(dllDir, path string, maxPackets int) (*ProbeReport, error) {
 		if pkt.KeyFrame {
 			st.KeyFrames++
 		}
-		if pkt.PTS != avNoptsValue {
+		if pkt.PTS != binding.NoptsValue {
 			st.LastPTS = pkt.PTS
 		}
 		if rep.Packets >= maxPackets {

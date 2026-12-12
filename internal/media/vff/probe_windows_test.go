@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/ffmpeg_binding"
 )
 
 // TestProbeLocalMP4 阶段 0 spike：懒加载 ffmpeg dll，打开本机已落盘的明文 mp4，
@@ -16,7 +18,7 @@ func TestProbeLocalMP4(t *testing.T) {
 	if dllDir == "" {
 		dllDir = `D:\Applications\mise\installs\ffmpeg\9.1.0\.mise-bins`
 	}
-	if _, err := os.Stat(filepath.Join(dllDir, avformatDLL)); err != nil {
+	if _, err := os.Stat(filepath.Join(dllDir, binding.AvformatDLL)); err != nil {
 		t.Skipf("ffmpeg dll not found in %s", dllDir)
 	}
 

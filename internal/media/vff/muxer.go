@@ -5,6 +5,8 @@ import (
 	"io"
 	"runtime"
 	"unsafe"
+
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/ffmpeg_binding"
 )
 
 // Muxer 是输出封装会话：把 Demuxer 读出的明文压缩包，经 libavformat muxer
@@ -15,7 +17,7 @@ import (
 //
 // 同一 Muxer 的写包/关闭必须串行调用。
 type Muxer struct {
-	b *procSet
+	b *binding.Lib
 
 	outCtx uintptr // AVFormatContext*（输出）
 	pb     uintptr // AVIOContext*（自定义写出）
@@ -45,12 +47,12 @@ type Muxer struct {
 
 // NewMuxer 基于已打开的 Demuxer 构建输出封装器：复制输入视频/音频轨为 fMP4，
 // 封装字节经 AVIO 回调写入 w。调用方用完必须 Close。
-func NewMuxer(dem *Demuxer, w io.Writer) (*Muxer, error) {
-	b := dem.b
-	inCtx := (*avFormatContext)(unsafe.Pointer(dem.ctx))
+func NewMuxer(dem *binding.Demuxer, w io.Writer) (*Muxer, error) {
+	b := dem.Lib()
+	inCtx := (*binding.AvFormatContext)(unsafe.Pointer(dem.Ctx()))
 
 	formatName := append([]byte("mp4"), 0)
-	outCtx, err := b.allocOutputContext2(&formatName[0])
+	outCtx, err := b.AllocOutputContext2(&formatName[0])
 	runtime.KeepAlive(formatName)
 	if err != nil {
 		return nil, err
@@ -60,30 +62,30 @@ func NewMuxer(dem *Demuxer, w io.Writer) (*Muxer, error) {
 		b:        b,
 		outCtx:   uintptr(outCtx),
 		writer:   w,
-		mapping:  make([]int, inCtx.nbStreams),
-		inStreams: make([]uintptr, inCtx.nbStreams),
+		mapping:  make([]int, inCtx.NbStreams),
+		inStreams: make([]uintptr, inCtx.NbStreams),
 	}
 
 	// 遍历输入流，仅复制视频/音频轨（字幕等丢弃），参照官方 remux.c。
-	for i := uint32(0); i < inCtx.nbStreams; i++ {
+	for i := uint32(0); i < inCtx.NbStreams; i++ {
 		inSt := inputStreamAt(inCtx, i)
-		if inSt == nil || inSt.codecpar == nil {
+		if inSt == nil || inSt.Codecpar == nil {
 			m.mapping[i] = -1
 			continue
 		}
-		cp := (*avCodecParameters)(unsafe.Pointer(inSt.codecpar))
-		if cp.codecType != mediaTypeVideo && cp.codecType != mediaTypeAudio {
+		cp := (*binding.AvCodecParameters)(unsafe.Pointer(inSt.Codecpar))
+		if cp.CodecType != binding.MediaTypeVideo && cp.CodecType != binding.MediaTypeAudio {
 			m.mapping[i] = -1
 			continue
 		}
 
-		outSt := b.newStream(m.outCtx)
+		outSt := b.NewStream(m.outCtx)
 		if outSt == nil {
 			m.close()
 			return nil, fmt.Errorf("avformat_new_stream failed for input stream %d", i)
 		}
-		outS := (*avStream)(outSt)
-		if ret := b.parametersCopy(uintptr(outS.codecpar), uintptr(inSt.codecpar)); ret < 0 {
+		outS := (*binding.AvStream)(outSt)
+		if ret := b.ParametersCopy(uintptr(outS.Codecpar), uintptr(inSt.Codecpar)); ret < 0 {
 			m.close()
 			return nil, fmt.Errorf("avcodec_parameters_copy: ffmpeg code %d", ret)
 		}
@@ -105,13 +107,13 @@ func NewMuxer(dem *Demuxer, w io.Writer) (*Muxer, error) {
 	}
 
 	// 自定义写出 AVIO：Go 固定缓冲 + write_packet 回调直写 w，不落盘。
-	m.avioBuf = make([]byte, avioBufferSize)
-	cb, ref := newWritePacketCallback(m.onWritePacket)
+	m.avioBuf = make([]byte, binding.AVIOBufferSize)
+	cb, ref := binding.NewWritePacketCallback(m.onWritePacket)
 	m.writeCb = cb
 	m.cbRef = ref
-	m.pb = uintptr(b.avioAlloc(
+	m.pb = uintptr(b.AvioAlloc(
 		uintptr(unsafe.Pointer(&m.avioBuf[0])),
-		avioBufferSize, 1,
+		binding.AVIOBufferSize, 1,
 		uintptr(unsafe.Pointer(m)),
 		cb,
 	))
@@ -119,7 +121,7 @@ func NewMuxer(dem *Demuxer, w io.Writer) (*Muxer, error) {
 		m.close()
 		return nil, fmt.Errorf("avio_alloc_context failed")
 	}
-	(*avFormatContext)(unsafe.Pointer(m.outCtx)).pb = unsafe.Pointer(m.pb)
+	(*binding.AvFormatContext)(unsafe.Pointer(m.outCtx)).PB = unsafe.Pointer(m.pb)
 
 	// fMP4 分片封装选项（empty_moov + 按关键帧分片），适配顺序流式回吐。
 	if err := m.writeHeader(); err != nil {
@@ -133,15 +135,15 @@ func NewMuxer(dem *Demuxer, w io.Writer) (*Muxer, error) {
 func (m *Muxer) writeHeader() error {
 	var opts uintptr
 	movKey := append([]byte("movflags"), 0)
-	movVal := append([]byte(muxerMovFlags), 0)
-	if ret := m.b.dictSet(uintptr(unsafe.Pointer(&opts)), &movKey[0], &movVal[0], 0); ret < 0 {
+	movVal := append([]byte(binding.MovFlags), 0)
+	if ret := m.b.DictSet(uintptr(unsafe.Pointer(&opts)), &movKey[0], &movVal[0], 0); ret < 0 {
 		return fmt.Errorf("av_dict_set movflags: ffmpeg code %d", ret)
 	}
-	defer m.b.dictFree(uintptr(unsafe.Pointer(&opts)))
+	defer m.b.DictFree(uintptr(unsafe.Pointer(&opts)))
 	runtime.KeepAlive(movKey)
 	runtime.KeepAlive(movVal)
 
-	if ret := m.b.writeHeader(m.outCtx, uintptr(unsafe.Pointer(&opts))); ret < 0 {
+	if ret := m.b.WriteHeader(m.outCtx, uintptr(unsafe.Pointer(&opts))); ret < 0 {
 		return fmt.Errorf("avformat_write_header: ffmpeg code %d", ret)
 	}
 	return nil
@@ -159,21 +161,21 @@ func (m *Muxer) WriteRawPacket(pkt uintptr, inIdx int) error {
 		return nil
 	}
 
-	p := (*avPacket)(unsafe.Pointer(pkt))
-	inSt := (*avStream)(unsafe.Pointer(m.inStreams[inIdx]))
-	outSt := (*avStream)(unsafe.Pointer(m.outStreams[outIdx]))
+	p := (*binding.AvPacket)(unsafe.Pointer(pkt))
+	inSt := (*binding.AvStream)(unsafe.Pointer(m.inStreams[inIdx]))
+	outSt := (*binding.AvStream)(unsafe.Pointer(m.outStreams[outIdx]))
 
-	p.streamIndex = int32(outIdx)
+	p.StreamIndex = int32(outIdx)
 	if inSt != nil && outSt != nil {
-		srcNum, srcDen := normTB(inSt.tbNum, inSt.tbDen)
-		dstNum, dstDen := normTB(outSt.tbNum, outSt.tbDen)
-		m.b.packetRescaleTS(pkt, srcNum, srcDen, dstNum, dstDen)
+		srcNum, srcDen := normTB(inSt.TBNum, inSt.TBDen)
+		dstNum, dstDen := normTB(outSt.TBNum, outSt.TBDen)
+		m.b.PacketRescaleTS(pkt, srcNum, srcDen, dstNum, dstDen)
 	}
 	// 时间戳归零：以本轨首包为基准平移到 0 起（须在 rescale 到输出时间基之后）。
 	m.normalizeTimestamps(p, outIdx)
-	p.pos = -1
+	p.Pos = -1
 
-	if ret := m.b.interleavedWriteFrame(m.outCtx, pkt); ret < 0 {
+	if ret := m.b.InterleavedWriteFrame(m.outCtx, pkt); ret < 0 {
 		return fmt.Errorf("av_interleaved_write_frame: ffmpeg code %d", ret)
 	}
 	return nil
@@ -186,28 +188,28 @@ func (m *Muxer) WriteRawPacket(pkt uintptr, inIdx int) error {
 // 补偿。基准按轨独立记录，保留包内 pts-dts 相对差；NOPTS/缺失时间戳的包保持不动。
 //
 // 必须在 packetRescaleTS 换算到输出流 time_base 之后调用，基准与差值同一时间基。
-func (m *Muxer) normalizeTimestamps(p *avPacket, outIdx int) {
+func (m *Muxer) normalizeTimestamps(p *binding.AvPacket, outIdx int) {
 	if outIdx < 0 || outIdx >= len(m.baseTs) {
 		return
 	}
 	if m.baseTs[outIdx] < 0 {
 		// 首包：优先 dts（解码时间轴是 fragment baseMediaDecodeTime 的依据），
 		// dts 缺失再退回 pts；两者都缺则不记基准、也不平移。
-		base := p.dts
-		if base == avNoptsValue || base < 0 {
-			base = p.pts
+		base := p.DTS
+		if base == binding.NoptsValue || base < 0 {
+			base = p.PTS
 		}
-		if base == avNoptsValue || base < 0 {
+		if base == binding.NoptsValue || base < 0 {
 			return
 		}
 		m.baseTs[outIdx] = base
 	}
 	base := m.baseTs[outIdx]
-	if p.pts != avNoptsValue && p.pts >= 0 {
-		p.pts -= base
+	if p.PTS != binding.NoptsValue && p.PTS >= 0 {
+		p.PTS -= base
 	}
-	if p.dts != avNoptsValue && p.dts >= 0 {
-		p.dts -= base
+	if p.DTS != binding.NoptsValue && p.DTS >= 0 {
+		p.DTS -= base
 	}
 }
 
@@ -237,12 +239,12 @@ func (m *Muxer) Close() {
 	}
 	m.closed = true
 	if m.outCtx != 0 {
-		m.b.writeTrailer(m.outCtx)
-		m.b.freeContext(m.outCtx)
+		m.b.WriteTrailer(m.outCtx)
+		m.b.FreeContext(m.outCtx)
 		m.outCtx = 0
 	}
 	if m.pb != 0 {
-		m.b.avioContextFree(uintptr(unsafe.Pointer(&m.pb)))
+		m.b.AvioContextFree(uintptr(unsafe.Pointer(&m.pb)))
 		m.pb = 0
 	}
 	m.cbRef = nil
@@ -251,27 +253,27 @@ func (m *Muxer) Close() {
 // close 失败路径的内部清理：不写 trailer，只释放已分配资源。
 func (m *Muxer) close() {
 	if m.outCtx != 0 {
-		m.b.freeContext(m.outCtx)
+		m.b.FreeContext(m.outCtx)
 		m.outCtx = 0
 	}
 	if m.pb != 0 {
-		m.b.avioContextFree(uintptr(unsafe.Pointer(&m.pb)))
+		m.b.AvioContextFree(uintptr(unsafe.Pointer(&m.pb)))
 		m.pb = 0
 	}
 	m.cbRef = nil
 }
 
 // inputStreamAt 从 AVFormatContext.streams 指针数组取第 i 条流。
-func inputStreamAt(ctx *avFormatContext, i uint32) *avStream {
-	if ctx.streams == nil || i >= ctx.nbStreams {
+func inputStreamAt(ctx *binding.AvFormatContext, i uint32) *binding.AvStream {
+	if ctx.Streams == nil || i >= ctx.NbStreams {
 		return nil
 	}
-	arr := (*[1 << 20]unsafe.Pointer)(ctx.streams)
+	arr := (*[1 << 20]unsafe.Pointer)(ctx.Streams)
 	p := arr[i]
 	if p == nil {
 		return nil
 	}
-	return (*avStream)(p)
+	return (*binding.AvStream)(p)
 }
 
 // normTB 归一化时间基：分母非正回落为 1，避免 rescale 除零。

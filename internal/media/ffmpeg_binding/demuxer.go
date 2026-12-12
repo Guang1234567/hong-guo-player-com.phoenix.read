@@ -1,4 +1,4 @@
-package vff
+package binding
 
 import (
 	"fmt"
@@ -6,9 +6,6 @@ import (
 	"runtime"
 	"unsafe"
 )
-
-// errUnsupported 当前平台未接入 ffmpeg 库绑定。
-var errUnsupported = fmt.Errorf("vff: ffmpeg library binding is only supported on Windows")
 
 // OpenConfig 打开输入的可选参数。
 type OpenConfig struct {
@@ -19,8 +16,9 @@ type OpenConfig struct {
 
 // Demuxer 是一条已打开输入的解封装会话，对应一个 AVFormatContext。
 // 同一 Demuxer 的读包/seek 必须串行调用；不同会话各自独立上下文。
+// 各媒体路线（vff / vffmse 等）均可复用本会话做库内解密、读包与关键帧 seek。
 type Demuxer struct {
-	b      *procSet
+	b      *Lib
 	ctx    unsafe.Pointer // AVFormatContext*
 	pkt    unsafe.Pointer // AVPacket*（alloc 一次，read_frame 复用，unref 后重用）
 	url    string
@@ -32,12 +30,12 @@ type Demuxer struct {
 
 // OpenDemuxer 加载绑定、打开输入并读取流信息。url 可为本地路径或 http(s) 地址。
 func OpenDemuxer(dllDir, url string, cfg OpenConfig) (*Demuxer, error) {
-	b, err := loadBinding(dllDir)
+	b, err := Load(dllDir)
 	if err != nil {
 		return nil, err
 	}
-	if !b.available() {
-		return nil, errUnsupported
+	if !b.Available() {
+		return nil, ErrUnsupported
 	}
 
 	// 构造 demuxer/协议选项字典；av_dict_set 回写不透明字典指针。
@@ -49,7 +47,7 @@ func OpenDemuxer(dllDir, url string, cfg OpenConfig) (*Demuxer, error) {
 		kbuf := append([]byte(key), 0)
 		vbuf := append([]byte(val), 0)
 		keepAlive = append(keepAlive, kbuf, vbuf)
-		if ret := b.dictSet(uintptr(unsafe.Pointer(&dict)), &kbuf[0], &vbuf[0], 0); ret < 0 {
+		if ret := b.DictSet(uintptr(unsafe.Pointer(&dict)), &kbuf[0], &vbuf[0], 0); ret < 0 {
 			return fmt.Errorf("av_dict_set %s: ffmpeg code %d", key, ret)
 		}
 		return nil
@@ -79,13 +77,13 @@ func OpenDemuxer(dllDir, url string, cfg OpenConfig) (*Demuxer, error) {
 	}
 	defer func() {
 		if dict != 0 {
-			b.dictFree(uintptr(unsafe.Pointer(&dict)))
+			b.DictFree(uintptr(unsafe.Pointer(&dict)))
 		}
 	}()
 
 	// C 字符串：UTF-8 末尾补 NUL，指针生命周期由 KeepAlive 保住。
 	cbuf := append([]byte(url), 0)
-	ctx, err := b.openInput(&cbuf[0], uintptr(unsafe.Pointer(&dict)))
+	ctx, err := b.OpenInput(&cbuf[0], uintptr(unsafe.Pointer(&dict)))
 	runtime.KeepAlive(cbuf)
 	for _, kb := range keepAlive {
 		runtime.KeepAlive(kb)
@@ -94,22 +92,22 @@ func OpenDemuxer(dllDir, url string, cfg OpenConfig) (*Demuxer, error) {
 		return nil, err
 	}
 
-	if err := b.findStreamInfo(uintptr(ctx)); err != nil {
-		b.closeInput(uintptr(unsafe.Pointer(&ctx)))
+	if err := b.FindStreamInfo(uintptr(ctx)); err != nil {
+		b.CloseInput(uintptr(unsafe.Pointer(&ctx)))
 		return nil, err
 	}
 
 	// 回源残缺（partial file / TLS 中断）时 find_stream_info 可能仍返回成功，但上下文
 	// 流表为空。此时进 av_find_best_stream / av_read_frame 会解引用空指针触发原生
 	// 访问违例（0xc0000005，Go 层无法 recover），故在进 DLL 前先判流数量。
-	if (*avFormatContext)(unsafe.Pointer(ctx)).nbStreams == 0 {
-		b.closeInput(uintptr(unsafe.Pointer(&ctx)))
-		return nil, fmt.Errorf("vff: input has no streams (partial or truncated source)")
+	if (*AvFormatContext)(unsafe.Pointer(ctx)).NbStreams == 0 {
+		b.CloseInput(uintptr(unsafe.Pointer(&ctx)))
+		return nil, fmt.Errorf("demuxer: input has no streams (partial or truncated source)")
 	}
 
-	pkt := b.packetAlloc()
+	pkt := b.PacketAlloc()
 	if pkt == nil {
-		b.closeInput(uintptr(unsafe.Pointer(&ctx)))
+		b.CloseInput(uintptr(unsafe.Pointer(&ctx)))
 		return nil, fmt.Errorf("av_packet_alloc failed")
 	}
 
@@ -123,45 +121,54 @@ func OpenDemuxer(dllDir, url string, cfg OpenConfig) (*Demuxer, error) {
 	}, nil
 }
 
+// Lib 返回底层绑定句柄，供路线侧调用输出封装等公共原语。
+func (d *Demuxer) Lib() *Lib { return d.b }
+
+// Ctx 返回 AVFormatContext* 句柄（uintptr），供需要解引用上下文镜像的路线侧使用。
+func (d *Demuxer) Ctx() uintptr { return uintptr(d.ctx) }
+
+// Pkt 返回复用的 AVPacket* 句柄（uintptr），供路线侧解引用包镜像。
+func (d *Demuxer) Pkt() uintptr { return uintptr(d.pkt) }
+
 // ReadPacket 读取下一个明文包；到结尾返回 io.EOF。
 // 返回的 Packet.Data 已是拷贝，Unref 后仍可安全持有。
 func (d *Demuxer) ReadPacket() (*Packet, error) {
-	ret := d.b.readFrame(uintptr(d.ctx), uintptr(d.pkt))
+	ret := d.b.ReadFrame(uintptr(d.ctx), uintptr(d.pkt))
 	if ret < 0 {
-		if int32(ret) == avErrorEOF {
+		if int32(ret) == ErrorEOF {
 			return nil, io.EOF
 		}
-		return nil, &fatalAvError{op: "av_read_frame", code: int32(ret)}
+		return nil, NewFatalError("av_read_frame", int32(ret))
 	}
 
-	p := (*avPacket)(d.pkt)
+	p := (*AvPacket)(d.pkt)
 	pkt := &Packet{
-		StreamIndex: int(p.streamIndex),
-		Size:        int(p.size),
-		PTS:         p.pts,
-		DTS:         p.dts,
-		Duration:    p.duration,
-		Pos:         p.pos,
-		KeyFrame:    p.flags&avPktFlagKey != 0,
-		TBNum:       int(p.tbNum),
-		TBDen:       int(p.tbDen),
+		StreamIndex: int(p.StreamIndex),
+		Size:        int(p.Size),
+		PTS:         p.PTS,
+		DTS:         p.DTS,
+		Duration:    p.Duration,
+		Pos:         p.Pos,
+		KeyFrame:    p.Flags&PktFlagKey != 0,
+		TBNum:       int(p.TBNum),
+		TBDen:       int(p.TBDen),
 	}
-	if p.data != nil && p.size > 0 {
-		src := unsafe.Slice((*byte)(p.data), p.size)
-		pkt.Data = make([]byte, p.size)
+	if p.Data != nil && p.Size > 0 {
+		src := unsafe.Slice((*byte)(p.Data), p.Size)
+		pkt.Data = make([]byte, p.Size)
 		copy(pkt.Data, src)
 	}
 
 	// 释放引用计数缓冲，保留 pkt 结构供下一次 read_frame 重用。
-	d.b.packetUnref(uintptr(d.pkt))
+	d.b.PacketUnref(uintptr(d.pkt))
 	return pkt, nil
 }
 
 // VideoStreamIndex 返回库内视频流下标；无视频轨返回错误。
-func (d *Demuxer) VideoStreamIndex() (int, error) { return d.bestStream(mediaTypeVideo, &d.vIdx) }
+func (d *Demuxer) VideoStreamIndex() (int, error) { return d.bestStream(MediaTypeVideo, &d.vIdx) }
 
 // AudioStreamIndex 返回库内音频流下标；无音频轨返回错误。
-func (d *Demuxer) AudioStreamIndex() (int, error) { return d.bestStream(mediaTypeAudio, &d.aIdx) }
+func (d *Demuxer) AudioStreamIndex() (int, error) { return d.bestStream(MediaTypeAudio, &d.aIdx) }
 
 // bestStream 缓存按媒体类型选出的流下标。
 func (d *Demuxer) bestStream(mediaType int, cache *int) (int, error) {
@@ -169,10 +176,10 @@ func (d *Demuxer) bestStream(mediaType int, cache *int) (int, error) {
 		return *cache, nil
 	}
 	// 双重保险：流表为空时不进 av_find_best_stream，避免库内解引用空流指针崩溃。
-	if (*avFormatContext)(unsafe.Pointer(d.ctx)).nbStreams == 0 {
-		return -1, fmt.Errorf("vff: no streams available")
+	if (*AvFormatContext)(unsafe.Pointer(d.ctx)).NbStreams == 0 {
+		return -1, fmt.Errorf("demuxer: no streams available")
 	}
-	idx, err := d.b.findBestStream(uintptr(d.ctx), mediaType)
+	idx, err := d.b.FindBestStream(uintptr(d.ctx), mediaType)
 	if err != nil {
 		return -1, err
 	}
@@ -189,12 +196,12 @@ func (d *Demuxer) Seek(streamIndex int, ts int64, flags int) error {
 // 的字节位置，不是对外输出流的偏移；叠 BACKWARD 回退到不晚于该位置的关键帧。
 // 仅当解封装器/协议支持字节 seek 时可用；不支持时库返回错误，由调用方回退。
 func (d *Demuxer) SeekBytes(offset int64) error {
-	return d.seekRef(-1, offset, avSeekByte|avSeekBackward)
+	return d.seekRef(-1, offset, SeekByte|SeekBackward)
 }
 
 // seekRef 调底层 av_seek_frame；streamIndex=-1 时由库选默认参考流，ts 按 AV_TIME_BASE。
 func (d *Demuxer) seekRef(streamIndex int, ts int64, flags int) error {
-	ret := d.b.seek(uintptr(d.ctx), streamIndex, ts, flags)
+	ret := d.b.Seek(uintptr(d.ctx), streamIndex, ts, flags)
 	if ret < 0 {
 		return fmt.Errorf("av_seek_frame: ffmpeg code %d", ret)
 	}
@@ -208,8 +215,8 @@ func (d *Demuxer) SeekSeconds(seconds float64) error {
 	if seconds < 0 {
 		seconds = 0
 	}
-	ts := int64(seconds * avTimeBase)
-	if err := d.seekRef(-1, ts, avSeekBackward); err != nil {
+	ts := int64(seconds * TimeBase)
+	if err := d.seekRef(-1, ts, SeekBackward); err != nil {
 		if err2 := d.seekRef(-1, ts, 0); err2 != nil {
 			return err2
 		}
@@ -219,7 +226,7 @@ func (d *Demuxer) SeekSeconds(seconds float64) error {
 }
 
 // Flush 丢弃内部缓冲，seek 后调用。
-func (d *Demuxer) Flush() { d.b.flush(uintptr(d.ctx)) }
+func (d *Demuxer) Flush() { d.b.Flush(uintptr(d.ctx)) }
 
 // Close 释放 packet 与上下文；可重复调用。
 func (d *Demuxer) Close() {
@@ -228,26 +235,12 @@ func (d *Demuxer) Close() {
 	}
 	d.closed = true
 	if d.pkt != nil {
-		d.b.packetFree(uintptr(unsafe.Pointer(&d.pkt)))
+		d.b.PacketFree(uintptr(unsafe.Pointer(&d.pkt)))
 	}
 	if d.ctx != nil {
-		d.b.closeInput(uintptr(unsafe.Pointer(&d.ctx)))
+		d.b.CloseInput(uintptr(unsafe.Pointer(&d.ctx)))
 	}
 }
 
 // URL 返回打开时的输入地址。
 func (d *Demuxer) URL() string { return d.url }
-
-// fatalAvError 库调用返回的非 EOF 致命错误，携带原始 ffmpeg 错误码，供上层记录并
-// 判定是否需要丢弃、重建会话。EOF 由调用方单独识别，不包成致命错误。
-type fatalAvError struct {
-	op   string
-	code int32
-}
-
-func (e *fatalAvError) Error() string {
-	return fmt.Sprintf("%s: ffmpeg code %d", e.op, e.code)
-}
-
-// Code 返回原始 ffmpeg 错误码（AVERROR_*）。
-func (e *fatalAvError) Code() int32 { return e.code }

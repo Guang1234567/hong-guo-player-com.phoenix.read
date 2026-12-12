@@ -1,5 +1,7 @@
 package vff
 
+import "github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/ffmpeg_binding"
+
 // Manager 聚合 vff 链路的注入配置。
 //
 // 方案甲（每请求新建）：每条播放请求打开一条独立的 Demuxer 连接，请求结束即关闭，
@@ -24,15 +26,15 @@ func (m *Manager) Backend() Backend { return m.backend }
 func (m *Manager) DllDir() string { return m.dllDir }
 
 // Available 报告 ffmpeg 库绑定是否就绪（dll 可加载、所需符号可解析）。
-// 底层 loadBinding 由 sync.Once 缓存：首次调用触发加载，失败即标记不可用，
+// 底层 binding.Load 由 sync.Once 缓存：首次调用触发加载，失败即标记不可用，
 // 后续调用不会反复重试。非 Windows 平台绑定恒为不可用。
 func (m *Manager) Available() bool {
-	b, err := loadBinding(m.dllDir)
+	b, err := binding.Load(m.dllDir)
 	if err != nil {
 		m.backend.Logf("vff binding unavailable (dll dir %s): %v", m.dllDir, err)
 		return false
 	}
-	if b == nil || !b.available() {
+	if b == nil || !b.Available() {
 		m.backend.Logf("vff binding unavailable: proc set incomplete (dll dir %s)", m.dllDir)
 		return false
 	}
@@ -42,7 +44,7 @@ func (m *Manager) Available() bool {
 // Session 为本次请求新建一条独立会话（打开 Demuxer）。返回的 Session 由调用方
 // 在请求结束后调用 Close 释放；Manager 不缓存、不复用。
 func (m *Manager) Session(src Source) (*Session, error) {
-	dem, err := OpenDemuxer(m.dllDir, src.URL, OpenConfig{KeyHex: src.KeyHex})
+	dem, err := binding.OpenDemuxer(m.dllDir, src.URL, binding.OpenConfig{KeyHex: src.KeyHex})
 	if err != nil {
 		return nil, err
 	}

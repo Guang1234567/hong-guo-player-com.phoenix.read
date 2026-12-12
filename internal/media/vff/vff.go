@@ -11,15 +11,15 @@
 //
 // 模块划分：
 //
-//   - avtypes.go   ：C ABI 类型镜像与常量（平台无关）
-//   - bind_windows ：Windows dll 懒加载、符号解析与 C 原语封装
-//   - bind_other   ：非 Windows 平台 stub
-//   - demuxer.go   ：解封装会话编排（打开/读包/seek/关闭，平台无关）
+//   - binding（internal/media/ffmpeg_binding）：公共 dll 懒加载、符号解析、C ABI
+//     镜像、解封装会话（Demuxer）与底层 C 原语；vff 与 vffmse 共同依赖，路线间隔离。
 //   - session.go   ：单次请求会话（持有本次打开的 Demuxer 与锚点表，请求结束关闭）
 //   - muxer.go     ：输出封装会话（库内重组装 fMP4 + 自定义 AVIO 回调）
 //   - remux.go     ：demuxer → muxer 顺序重封装流水线
 //   - manager.go   ：配置注入 + 每请求新建会话的生命周期管理（方案甲，不复用连接）
 //   - probe.go     ：绑定探针统计（阶段 0 验证用）
+//   - anchors.go   ：关键帧锚点对照表（输出水位 ↔ 源定位）
+//   - range.go     ：HTTP Range 字节区间解析
 package vff
 
 import "time"

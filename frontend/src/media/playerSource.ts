@@ -61,8 +61,8 @@ export function getStandardMediaSource(): MediaSourceCtorLike | null {
 
 // --- 引擎适配器接口 ----------------------------------------------------------
 
-/** 播放引擎类型：直连本地解密 / 后端代理 MSE。 */
-export type PlayerMode = 'direct' | 'proxy'
+/** 播放引擎类型：直连本地解密 / 后端代理 MSE / vffmse 后端分段 MSE。 */
+export type PlayerMode = 'direct' | 'proxy' | 'vffmse'
 
 /** 分片时间范围（用于 seek 定位）。 */
 export interface PlayerSegmentRange {
@@ -141,6 +141,13 @@ export interface EngineAdapter {
 
   /** 开始播放，可选从 startSec 起播；内部完成 MS/SB/init/泵/兜底。 */
   start(startSec?: number): Promise<void>
+  /**
+   * 显式 seek 到指定秒。MSE 分片流里目标不在缓冲段内时，浏览器会把 currentTime 当场
+   * 钳回最近可播点，因此不能靠「先赋值 currentTime 再从 seeking 事件读目标」；引擎应
+   * 直接记住目标秒、清缓冲按秒回源，待目标被新片覆盖后再拨播放头。未实现时会话层回退
+   * 到原生 currentTime 赋值（可 Range 全量流用）。
+   */
+  seekTo?(sec: number): void
   //loadManifest(): Promise<PlayerManifest>
   //appendInit(): Promise<void>
   //fetchFragment(index: number): Promise<PlayerFragment>

@@ -1,0 +1,515 @@
+// Engine 层：vffmse 的 MSE 编排。
+//
+// 形态乙（对齐 mpv demux）：后端不预切段、不出段清单。Engine 持有 MediaSource /
+// 合并 SourceBuffer / 取片泵 / seek 重建 / 缓冲淘汰 / EoS 生命周期；预取、淘汰窗口、
+// 重试退避、EoS 判定全部委托给 Policy（可插拔），取字节委托 Transport。不复用旧
+// proxyMse 的双轨编排，音频内嵌在同一片 fMP4，只用一条合并 SB。
+//
+// 共享上下文（事件桥 / 音量 / 倍速 / 快照续播 / appendBytes 等待 updateend）复用
+// playerSession 的 createSessionContext，Engine 只补私有编排。
+
+import type { SessionContext } from '../playerSession'
+import { waitUpdateEnd } from '../playerSession'
+import { MseSessionUnsupportedError } from '../playerSource'
+import { VffMseTransport } from './transport'
+import { MpvDemuxPolicy } from './mpvPolicy'
+import type { DemuxPolicy } from './policy'
+
+/** 合并 SB mime：视频编码 + AAC 音频；与后端同片封装对齐。 */
+function pickCombinedMime(msCtor: typeof MediaSource, codec: string): string {
+  const c = (codec || '').toLowerCase()
+  let video = ''
+  if (c.includes('hevc') || c.includes('h265') || c.includes('hvc') || c.includes('bytevc1')) {
+    video = 'hvc1.1.6.L120.90'
+  } else if (c.includes('h264') || c.includes('avc')) {
+    video = 'avc1.640028'
+  } else {
+    video = 'hvc1.1.6.L120.90'
+  }
+  const combined = `video/mp4; codecs="${video},mp4a.40.2"`
+  try {
+    if (msCtor.isTypeSupported(combined)) return combined
+  } catch {
+    /* ignore */
+  }
+  const videoOnly = `video/mp4; codecs="${video}"`
+  try {
+    if (msCtor.isTypeSupported(videoOnly)) return videoOnly
+  } catch {
+    /* ignore */
+  }
+  return ''
+}
+
+export interface VffMseEngineDeps {
+  policy?: DemuxPolicy
+}
+
+/** 创建 vffmse 引擎适配器；policy 缺省用 MpvDemuxPolicy。 */
+export function createVffMseEngine(ctx: SessionContext, deps: VffMseEngineDeps = {}) {
+  const policy = deps.policy ?? new MpvDemuxPolicy()
+
+  const state = {
+    mediaSource: null as MediaSource | null,
+    objectUrl: '',
+    sb: null as SourceBuffer | null,
+    transport: null as VffMseTransport | null,
+    transportDirty: false,
+    inFlight: false,
+    pendingSeekSec: 0,
+    seekToken: 0,
+    pumpQueued: false,
+    ended: false,
+    needDropBuffers: false,
+    failCount: 0,
+    /** 上一片回传的下一视频关键帧 DTS 解码轴秒；<0 表示无锚点（到结尾或空档 seek 后失效）。 */
+    nextKeySec: -1,
+    /** 后端已读到 EOF（回传 nextKey<0）：无下一片，播到缓冲尾即结束，不再回源。 */
+    atEnd: false,
+    /** 首片媒体帧是否已追加成功；此前浏览器复位 currentTime 派发的 seeking 属起播抖动，不参与 seek 判定。 */
+    firstMediaAppended: false,
+  }
+
+  // --- 缓冲 / 定位工具 -----------------------------------------------------
+
+  function bufferedEnd(): number {
+    const b = ctx.video.buffered
+    return b.length ? b.end(b.length - 1) : ctx.video.currentTime
+  }
+
+  function isTimeBuffered(sec: number): boolean {
+    const b = ctx.video.buffered
+    for (let i = 0; i < b.length; i++) {
+      if (sec >= b.start(i) - 0.05 && sec <= b.end(i) - 0.1) return true
+    }
+    return false
+  }
+
+  /** 贴边容差：播放头落在缓冲尾部这一小段内视为「即将续上」，不触发重建式 seek。 */
+  const EDGE_TOLERANCE = 0.3
+
+  /** 目标是否已被缓冲覆盖（含贴边余量），供 seeking 去抖判断：刚探出缓冲尾一小段也算贴边。 */
+  function nearBuffered(sec: number): boolean {
+    const b = ctx.video.buffered
+    for (let i = 0; i < b.length; i++) {
+      if (sec >= b.start(i) - 0.05 && sec <= b.end(i) + 0.15) return true
+    }
+    return false
+  }
+
+  /** 播放头所在缓冲段；返回段起点与段尾。不在任何段返回 null。 */
+  function segmentAt(sec: number): { start: number; end: number } | null {
+    const b = ctx.video.buffered
+    for (let i = 0; i < b.length; i++) {
+      if (sec >= b.start(i) - 0.05 && sec <= b.end(i) + 0.15) {
+        return { start: b.start(i), end: b.end(i) }
+      }
+    }
+    return null
+  }
+
+  /**
+   * 续片锚点：优先用后端回传的下一关键帧 DTS 秒；锚点缺失或已落在缓冲尾之后过远时，
+   * 回退到缓冲尾。全链路走解码轴，不回退到上一已缓冲 GOP。
+   */
+  function anchorNextKey(buffered: number): number {
+    if (state.nextKeySec >= 0 && state.nextKeySec > buffered - EDGE_TOLERANCE) {
+      return state.nextKeySec
+    }
+    return buffered
+  }
+
+  /** 整集时长：优先 MSE 从 moov 派生的 video.duration；未知返回 0。 */
+  function currentDuration(): number {
+    const d = ctx.video.duration
+    return Number.isFinite(d) && d > 0 ? d : 0
+  }
+
+  /** 续播分片入缓冲后再定位；未覆盖前保持等待，避免缓冲为空时过早 seek 被重置。 */
+  function maybeApplyPendingSeek(): void {
+    if (ctx.destroyed || state.pendingSeekSec <= 0) return
+    if (isTimeBuffered(state.pendingSeekSec)) {
+      try {
+        ctx.video.currentTime = state.pendingSeekSec
+      } catch {
+        /* ignore */
+      }
+      state.pendingSeekSec = 0
+      return
+    }
+    const b = ctx.video.buffered
+    for (let i = 0; i < b.length; i++) {
+      const start = b.start(i)
+      if (start >= state.pendingSeekSec - 0.5 && start <= state.pendingSeekSec + 2) {
+        try {
+          ctx.video.currentTime = start
+        } catch {
+          /* ignore */
+        }
+        state.pendingSeekSec = 0
+        return
+      }
+    }
+    let bestIdx = -1
+    let bestDist = Infinity
+    for (let i = 0; i < b.length; i++) {
+      const start = b.start(i)
+      if (start < state.pendingSeekSec - 0.05) continue
+      const d = start - state.pendingSeekSec
+      if (d < bestDist) {
+        bestDist = d
+        bestIdx = i
+      }
+    }
+    if (bestIdx >= 0) {
+      try {
+        ctx.video.currentTime = b.start(bestIdx)
+      } catch {
+        /* ignore */
+      }
+      state.pendingSeekSec = 0
+    }
+  }
+
+  async function dropBuffers(): Promise<void> {
+    const sb = state.sb
+    if (!sb || sb.buffered.length === 0) return
+    if (sb.updating) await waitUpdateEnd(sb)
+    if (ctx.destroyed) return
+    try {
+      const end = sb.buffered.end(sb.buffered.length - 1)
+      sb.remove(0, end)
+      await waitUpdateEnd(sb)
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async function evictOldBuffers(now: number): Promise<void> {
+    const sb = state.sb
+    const cutoff = policy.evictCutoff(now)
+    if (!sb || cutoff <= 2) return
+    if (ctx.destroyed || !state.mediaSource || state.mediaSource.readyState !== 'open') return
+    if (sb.buffered.length > 0 && sb.buffered.start(0) < cutoff - 5) {
+      if (sb.updating) await waitUpdateEnd(sb)
+      if (ctx.destroyed) return
+      try {
+        sb.remove(0, cutoff)
+        await waitUpdateEnd(sb)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  // --- 取片 / 追加 ----------------------------------------------------------
+
+  function ensureTransport(): VffMseTransport {
+    if (!state.transport || state.transportDirty) {
+      state.transport = new VffMseTransport(ctx.stream.vffmse_url ?? '', ctx.signal)
+      state.transportDirty = false
+    }
+    return state.transport
+  }
+
+  async function appendPlay(seekSec: number, token: number): Promise<void> {
+    const sb = state.sb
+    if (state.inFlight || !sb) return
+    state.inFlight = true
+    try {
+      const result = await ensureTransport().fetchPlay(seekSec)
+      if (ctx.destroyed || token !== state.seekToken) return
+      // 不做前置 GOP 去重：相邻分片的边界关键帧按后端 cut-here 归属下一片，贴边帧交给
+      // MSE / 解码器自然对齐；Engine 只追加，不按时间轴判重、不跨缺口修补（对齐 mpv
+      // demux 连续队列语义）。锚点与 atEnd 只采纳后端回传的 nextKey。
+      // fMP4 单片被 muxer 基准化到片内近 0，需把本片对齐回全局解码位置：append 前按回传的
+      // DTS 解码轴起点秒设 timestampOffset（MSE 标准分片对齐做法）；片内首包的微小相对
+      // 偏移由解码器容错。offset 是持久属性，每片按本片起点覆盖重设。
+      if (result.segStartSec >= 0) {
+        if (sb.updating) await waitUpdateEnd(sb)
+        if (ctx.destroyed || token !== state.seekToken) return
+        sb.timestampOffset = result.segStartSec
+      }
+      await ctx.appendBytes(sb, result.bytes)
+      if (ctx.destroyed || token !== state.seekToken) return
+      // 锚点只在本片成功追加后更新；失配/销毁的旧片不影响新会话锚点。
+      state.firstMediaAppended = true
+      state.nextKeySec = result.nextKeySec
+      state.atEnd = result.nextKeySec < 0
+      console.log(`[vffmse-append] dts=${seekSec.toFixed(2)} startDts=${result.segStartSec.toFixed(2)} bytes=${result.bytes.byteLength} nextKey=${result.nextKeySec.toFixed(2)}`)
+      maybeApplyPendingSeek()
+    } finally {
+      state.inFlight = false
+    }
+  }
+
+  // --- 取片泵 ----------------------------------------------------------------
+
+  function schedulePump(): void {
+    if (ctx.destroyed) return
+    if (ctx.pumping) {
+      state.pumpQueued = true
+      return
+    }
+    void playPump()
+  }
+
+  async function playPump(): Promise<void> {
+    if (ctx.pumping || ctx.destroyed) return
+    ctx.pumping = true
+    try {
+      if (state.ended && state.mediaSource) {
+        try {
+          ;(state.mediaSource as unknown as { removeEndOfStream(): void }).removeEndOfStream()
+        } catch {
+          /* ignore */
+        }
+        state.ended = false
+      }
+      while (!ctx.destroyed) {
+        state.pumpQueued = false
+        const token = state.seekToken
+        const now = ctx.video.currentTime
+        const buffered = bufferedEnd()
+
+        if (state.needDropBuffers) {
+          state.needDropBuffers = false
+          await dropBuffers()
+          if (ctx.destroyed || token !== state.seekToken) break
+        }
+
+        let target = -1
+        const seg = segmentAt(now)
+        const covered = seg !== null
+
+        // 后端已读到 EOF（nextKey<0）：后续无数据，不再回源。EOS 是「无更多数据」的
+        // 声明，不要求播放头贴近缓冲尾——末段音视频末帧对齐缺口可能让播放头停在距尾
+        // 一小段，贴边条件会卡住永不 EOS、永不触发 ended（片尾死锁）。只要 SB 不在
+        // 更新中就结束流，浏览器播完已缓冲帧后自然出 ended；updating 中则本轮跳过，
+        // 等下一次 timeupdate / waiting 进泵重试。
+        if (state.atEnd) {
+          if (
+            state.mediaSource &&
+            state.mediaSource.readyState === 'open' &&
+            !state.sb?.updating
+          ) {
+            try {
+              state.mediaSource.endOfStream()
+            } catch {
+              /* ignore */
+            }
+            state.ended = true
+          }
+          break
+        }
+
+        // 续播 / 重建定位：目标秒尚未被缓冲时，直接按它 seek 取片，不从 0 顺序慢拉；
+        // 片追加覆盖目标后由 maybeApplyPendingSeek 定位播放头，并清零 pendingSeekSec。
+        const seekTarget =
+          state.pendingSeekSec > 0 && !isTimeBuffered(state.pendingSeekSec)
+            ? state.pendingSeekSec
+            : -1
+
+        if (seekTarget >= 0) {
+          target = seekTarget
+        } else if (!covered) {
+          // 播放头脱离所有缓冲段（真空档 / GOP 边界缺口）：优先锚定前方下一关键帧 DTS，
+          // 向前补片；无前方锚点才按当前秒 seek，避免回头落进旧已缓冲 GOP 原地打转。
+          if (state.nextKeySec >= 0 && state.nextKeySec > now + EDGE_TOLERANCE) {
+            target = state.nextKeySec
+          } else {
+            target = now
+            state.nextKeySec = -1
+          }
+        } else if (policy.shouldPrefetchAhead(now, seg.end)) {
+          // 预取按「播放头所在段的尾部」判，不能用最远一段的尾部。前端只负责追加，
+          // 不做跨缺口前跳修补（mpv 连续队列无此步）；续片锚定后端回传的下一关键帧。
+          target = anchorNextKey(buffered)
+        } else {
+          // 当前段余量够：若补到整集结尾则 EoS，否则停泵等 timeupdate / waiting。
+          if (policy.shouldEnded(now, buffered, currentDuration())) {
+            if (
+              state.mediaSource &&
+              state.mediaSource.readyState === 'open' &&
+              !state.sb?.updating
+            ) {
+              try {
+                state.mediaSource.endOfStream()
+              } catch {
+                /* ignore */
+              }
+            }
+            state.ended = true
+          }
+          break
+        }
+
+        await evictOldBuffers(now)
+        if (ctx.destroyed || token !== state.seekToken) break
+
+        try {
+          await appendPlay(target, token)
+          state.failCount = 0
+        } catch (e) {
+          if (ctx.destroyed || token !== state.seekToken || (e as Error)?.name === 'AbortError') break
+          state.failCount++
+          if (state.failCount <= policy.maxRetries()) {
+            await sleep(policy.backoffMs(state.failCount))
+            if (ctx.destroyed || token !== state.seekToken) break
+            continue
+          }
+          ctx.fatal(e instanceof Error ? e : new Error(String(e)))
+          break
+        }
+
+        if (!state.pumpQueued && seg && !policy.shouldPrefetchAhead(now, seg.end)) {
+          break
+        }
+      }
+    } finally {
+      ctx.pumping = false
+      if (state.pumpQueued && !ctx.destroyed) schedulePump()
+    }
+  }
+
+  // --- seek ----------------------------------------------------------------
+
+  /**
+   * 显式 seek：目标不在缓冲段内时，MSE 会把 currentTime 当场钳回最近可播点，所以不能先
+   * 赋值 currentTime 再从 seeking 事件读目标。这里直接记住目标秒、清缓冲按秒重建回源，
+   * 待目标被新片覆盖后由 maybeApplyPendingSeek 再拨播放头。目标已缓冲时走原生微调。
+   */
+  function requestSeek(sec: number): void {
+    if (ctx.destroyed) return
+    const target = Math.max(0, sec)
+    if (isTimeBuffered(target)) {
+      state.pendingSeekSec = 0
+      try {
+        ctx.video.currentTime = target
+      } catch {
+        /* ignore */
+      }
+      schedulePump()
+      return
+    }
+    state.seekToken++
+    ctx.abortCtrl.abort()
+    ctx.abortCtrl = new AbortController()
+    state.transportDirty = true
+    state.failCount = 0
+    state.ended = false
+    state.inFlight = false
+    state.needDropBuffers = true
+    state.nextKeySec = -1
+    state.atEnd = false
+    state.pendingSeekSec = target
+    schedulePump()
+  }
+
+  function handleSeeking(): void {
+    if (ctx.destroyed) return
+    // 首片媒体帧尚未追加：新 MediaSource 打开 / init 段阶段浏览器把 currentTime 复位到 0 派发的
+    // seeking 属起播抖动，不能据此覆盖 start 锚定的 pendingSeekSec，否则续播位置被冲回 0。
+    if (!state.firstMediaAppended) return
+    // 显式重建 seek 进行中：清缓冲 / 空窗期浏览器触发的 seeking 钳回抖动，不覆盖 pendingSeek。
+    if (state.pendingSeekSec > 0 && state.needDropBuffers) return
+    const target = ctx.video.currentTime
+    // 贴边已被缓冲覆盖：原地等泵续片，不 abort、不重建，避免播放头贴边界抖动反复打断在飞请求。
+    if (nearBuffered(target)) {
+      state.pendingSeekSec = 0
+      schedulePump()
+      return
+    }
+    // 同一 seek 窗口已在重建：不重复 abort / 自增 token，等当前重建落地，抑制 abort 风暴。
+    if (state.needDropBuffers && Math.abs(target - state.pendingSeekSec) < EDGE_TOLERANCE) {
+      return
+    }
+    requestSeek(target)
+  }
+
+  // --- 生命周期 ------------------------------------------------------------
+
+  async function start(startSeconds = 0): Promise<void> {
+    const transport = new VffMseTransport(ctx.stream.vffmse_url ?? '', ctx.signal)
+    state.transport = transport
+
+    const ms = new MediaSource()
+    state.mediaSource = ms
+    state.objectUrl = URL.createObjectURL(ms)
+    ctx.video.src = state.objectUrl
+    ctx.video.load()
+    await ctx.waitForSourceOpen(ms)
+    if (ctx.destroyed || ms.readyState !== 'open') return
+
+    const mime = pickCombinedMime(MediaSource, ctx.stream.codec ?? '')
+    if (!mime) throw new MseSessionUnsupportedError('MSE does not support vffmse codecs', 'vffmse')
+    state.sb = ms.addSourceBuffer(mime)
+    state.sb.addEventListener('error', () => {
+      const e = ctx.video.error
+      console.log(`[vffmse-sb-error] SourceBuffer error; videoError=${e ? `${e.code}:${e.message}` : 'null'}`)
+    })
+
+    const init = await transport.fetchInit()
+    await ctx.appendBytes(state.sb, init)
+    if (ctx.destroyed) return
+
+    const dur = currentDuration()
+    const startAt = startSeconds > 1 && (dur <= 0 || startSeconds < dur - 2) ? startSeconds : 0
+    state.pendingSeekSec = startAt
+
+    ctx.video.addEventListener('timeupdate', onTimeUpdateBound)
+    ctx.video.addEventListener('seeking', onSeekingBound)
+    ctx.video.addEventListener('waiting', onWaitBound)
+    ctx.video.addEventListener('stalled', onWaitBound)
+    ctx.bridgeVideoEvents()
+    schedulePump()
+  }
+
+  function cleanup(): void {
+    state.seekToken++
+    ctx.video.removeEventListener('timeupdate', onTimeUpdateBound)
+    ctx.video.removeEventListener('seeking', onSeekingBound)
+    ctx.video.removeEventListener('waiting', onWaitBound)
+    ctx.video.removeEventListener('stalled', onWaitBound)
+    if (state.mediaSource && state.mediaSource.readyState === 'open') {
+      try {
+        state.mediaSource.endOfStream()
+      } catch {
+        /* ignore */
+      }
+    }
+    if (state.objectUrl) {
+      URL.revokeObjectURL(state.objectUrl)
+      state.objectUrl = ''
+    }
+    try {
+      ctx.video.removeAttribute('src')
+    } catch {
+      /* ignore */
+    }
+    state.mediaSource = null
+    state.sb = null
+    state.transport = null
+    state.inFlight = false
+    state.pendingSeekSec = 0
+    state.failCount = 0
+    state.nextKeySec = -1
+    state.atEnd = false
+  }
+
+  const onTimeUpdateBound = () => schedulePump()
+  const onSeekingBound = () => handleSeeking()
+  const onWaitBound = () => schedulePump()
+
+  return {
+    mode: 'vffmse' as const,
+    isBlobMode: false,
+    start,
+    seekTo: requestSeek,
+    cleanup,
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}

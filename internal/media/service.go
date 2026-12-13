@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vff"
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vffmse"
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vmp4"
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/parallel"
 	"github.com/beilunyang/openhongguo/sdk"
@@ -59,6 +60,10 @@ type StreamOption struct {
 	// VFFURL 是 ffmpeg 库路线（vff）代理地址：库内解密 + 库内 remux 成 fMP4 流，
 	// 与 vmp4 并行可切换；原生 <video>.src 直喂。
 	VFFURL string `json:"vff_url,omitempty"`
+	// VffMseURL 是 vffmse 路线基础地址：后端 libavformat demux，按需按秒 seek 读出
+	// fMP4 分片，前端 MSE appendBuffer；与 vmp4/vff 同级并行可切换。两入口挂在此
+	// token 下：<VffMseURL>/init、<VffMseURL>/play?seek_dts=<秒>。
+	VffMseURL string `json:"vffmse_url,omitempty"`
 }
 
 // PlaybackInfo is returned to the frontend for one episode.
@@ -70,6 +75,7 @@ type PlaybackInfo struct {
 	Protected       bool           `json:"protected"`
 	FFmpegAvailable bool           `json:"ffmpeg_available"`
 	VFFAvailable    bool           `json:"vff_available"`
+	VffMseAvailable bool          `json:"vffmse_available"`
 	DefaultToken    string         `json:"default_token,omitempty"`
 	Streams         []StreamOption `json:"streams"`
 }
@@ -136,6 +142,10 @@ type Service struct {
 	// vff ffmpeg 库路线管理器：复用 Demuxer 长连接 + 库内 remux 成 fMP4 流，
 	// 与 vmp4 并行可切换；内部状态收敛到 vff 子包。
 	vff *vff.Manager
+
+	// vffmse 路线管理器：libavformat demux + 关键帧分段 fMP4，前端 MSE 消费；
+	// 与 vmp4/vff 同级并行；段表元数据缓存收敛到 vffmse 子包。
+	vffmse *vffmse.Manager
 }
 
 // Config configures the media proxy/decrypt service.
@@ -210,6 +220,7 @@ func NewService(cfg Config) (*Service, error) {
 	s.vmp4 = vmp4.NewManager(s, filepath.Join(cfg.CacheDir, "vmp4", "cache"), cfg.MaxCacheMB*1024*1024)
 	s.vff = vff.NewManager(s, vffDllDir(ffmpegPath))
 	logger.Printf("vff dll dir : %s", s.vff.DllDir())
+	s.vffmse = vffmse.NewManager(s, vffDllDir(ffmpegPath))
 
 	go s.cleanupLoop()
 	return s, nil
@@ -363,6 +374,9 @@ func (s *Service) ClearCache() error {
 	if s.vff != nil {
 		s.vff.CloseAll()
 	}
+	if s.vffmse != nil {
+		s.vffmse.CloseAll()
+	}
 
 	entries, err := os.ReadDir(s.cacheDir)
 	if err != nil {
@@ -447,6 +461,8 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID, se
 	entries := make([]*streamEntry, 0, len(usable))
 	// vff 库绑定就绪才下发 vff_url；不可用时前端回退 vmp4 纯 Go 路线。
 	vffOk := s.vff != nil && s.vff.Available()
+	// vffmse 复用同一套 ffmpeg dll 绑定，可用性与 vff 同根；独立判定以便未来解耦。
+	vffMseOk := s.vffmse != nil && s.vffmse.Available()
 	for _, st := range usable {
 		tok := randomToken()
 		def := st.Definition
@@ -477,10 +493,14 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID, se
 		entries = append(entries, entry)
 		vmp4URL := ""
 		vffURL := ""
+		vffMseURL := ""
 		if pb.AudioURL == "" {
 			vmp4URL = "/api/vmp4/play/" + tok
 			if vffOk {
 				vffURL = "/api/vff/play/" + tok
+			}
+			if vffMseOk {
+				vffMseURL = "/api/vffmse/" + tok
 			}
 		}
 		options = append(options, StreamOption{
@@ -504,6 +524,7 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID, se
 			MSEURL:         "/api/mse/" + tok,
 			VMP4URL:        vmp4URL,
 			VFFURL:         vffURL,
+			VffMseURL:      vffMseURL,
 		})
 	}
 
@@ -522,6 +543,7 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID, se
 		Protected:       pb.Protected,
 		FFmpegAvailable: s.FFmpegAvailable(),
 		VFFAvailable:     vffOk,
+		VffMseAvailable: vffMseOk,
 		DefaultToken:    defaultToken,
 		Streams:         options,
 	}
@@ -1465,6 +1487,9 @@ func (s *Service) cleanupLoop() {
 		}
 		if s.vff != nil {
 			s.vff.PruneIdle()
+		}
+		if s.vffmse != nil {
+			s.vffmse.PruneIdle()
 		}
 	}
 }

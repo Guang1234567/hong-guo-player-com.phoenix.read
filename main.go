@@ -241,6 +241,9 @@ func withCORS(next http.Handler) http.Handler {
 			w.Header().Set("Vary", "Origin")
 			// 页面从普通来源访问回环私有地址时，Chromium 私有网络访问(PNA)要求该声明。
 			w.Header().Set("Access-Control-Allow-Private-Network", "true")
+			// 非简单响应头需显式暴露，前端 JS 才能经 headers.get 读取。
+			w.Header().Set("Access-Control-Expose-Headers",
+				"X-Next-Key-Sec, X-Seg-Start-Dts-Sec, X-VMP4-Cache, Content-Range, Content-Disposition")
 		}
 		if r.Method == http.MethodOptions {
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")

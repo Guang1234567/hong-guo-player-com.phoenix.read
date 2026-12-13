@@ -59,7 +59,7 @@ const emit = defineEmits<{
   (e: 'retry'): void
   (e: 'time-update', sec: number, duration: number): void
   (e: 'request-preload-next'): void
-  (e: 'mode-change', mode: 'direct' | 'proxy'): void
+  (e: 'mode-change', mode: PlayerMode): void
 }>()
 
 const stageRef = ref<HTMLElement | null>(null)
@@ -322,9 +322,12 @@ async function loadIntoSlot(
 
   // 方案 B：虚拟可寻址 MP4，原生 <video>.src 直喂；后端按需回源解密样本，不建 MSE，
   // 浏览器按渐进 MP4 发字节 Range，原生拖动进度条。显式切换引擎时不接管，仍走工厂链路。
-  // remux 路线在 vff（ffmpeg 库）/ vmp4（纯 Go）间按偏好选择，缺路线自动回退。
+  // remux 路线在 vff（ffmpeg 库）/ vmp4（纯 Go）间按偏好选择。
+  // 路线隔离：偏好 vffmse 时不被 remux 直喂接管——vffmse 走工厂 MSE 引擎，不满足条件就地报错，
+  // 不回落到 vff/vmp4 直喂；直喂分支只服务 proxy / direct 偏好。
+  const preferVffMse = prefsStore.playbackMode === 'vffmse'
   const remux = pickRemuxRoute(stream, prefsStore.remuxRoute)
-  if (!forceMode && remux && !stream.audio_url) {
+  if (!forceMode && !preferVffMse && remux && !stream.audio_url) {
     const resume = startSec > 2 ? startSec : 0
     // 时间戳模型不同，续播位置只能记一遍，避免 offset 与元素本地时间叠加翻倍：
     //  - vff：库内 remux 用 default_base_moof，seek 后首 moof 为 base、本地时间从近 0 重排，

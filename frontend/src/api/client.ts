@@ -258,6 +258,8 @@ export interface StreamOption {
   vmp4_url?: string
   /** vff（ffmpeg 库）路线：库内解密 + 库内 remux 成 fMP4，原生 <video>.src 直喂；与 vmp4 并行可切换。 */
   vff_url?: string
+  /** vffmse 路线：后端 libavformat demux，按需按秒 seek 读出 fMP4 分片，前端 MSE appendBuffer；与 vmp4/vff 同级并行。 */
+  vffmse_url?: string
 }
 
 export interface PlaybackInfo {
@@ -269,6 +271,8 @@ export interface PlaybackInfo {
   ffmpeg_available: boolean
   /** vff 库绑定是否就绪（dll 可加载）；false/缺省时前端只走 vmp4。 */
   vff_available?: boolean
+  /** vffmse 绑定是否就绪；与 vff 同根 dll，独立字段便于未来解耦。 */
+  vffmse_available?: boolean
   default_token?: string
   streams: StreamOption[]
 }

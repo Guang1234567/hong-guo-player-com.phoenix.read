@@ -157,6 +157,10 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/vmp4/download/{token}", s.handleVMP4Download)
 	// vff ffmpeg 库路线：库内解密 + 库内 remux 成 fMP4 流，与 vmp4 并行可切换。
 	mux.HandleFunc("GET /api/vff/play/{token}", s.handleVFFPlay)
+	// vffmse 路线：后端 libavformat demux，按需按秒 seek 读出 fMP4 分片，前端 MSE
+	// appendBuffer；与 vmp4/vff 同级并行。两入口：init 段、play（?seek_dts=秒）。
+	mux.HandleFunc("GET /api/vffmse/{token}/init", s.handleVffMseInit)
+	mux.HandleFunc("GET /api/vffmse/{token}/play", s.handleVffMsePlay)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -778,6 +782,14 @@ func (s *Server) handleVMP4Download(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleVFFPlay(w http.ResponseWriter, r *http.Request) {
 	s.media.ServeVFFPlay(w, r, r.PathValue("token"))
+}
+
+func (s *Server) handleVffMseInit(w http.ResponseWriter, r *http.Request) {
+	s.media.ServeVffMseInit(w, r, r.PathValue("token"))
+}
+
+func (s *Server) handleVffMsePlay(w http.ResponseWriter, r *http.Request) {
+	s.media.ServeVffMsePlay(w, r, r.PathValue("token"))
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {

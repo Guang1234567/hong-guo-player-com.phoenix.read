@@ -39,6 +39,10 @@ type ParsedTrack struct {
 	MediaHeaderBox []byte // vmhd / smhd
 	CleanStsdBox   []byte // 已剥离 sinf 的明文 stsd 整盒
 	Samples        []Mp4Sample
+	// StssPresent 标记容器 moov 是否带 stss（同步样本表）。false 表示缺 stss，
+	// Samples[*].IsSync 是「全部视为同步」的兜底默认值，不代表真关键帧；
+	// libavformat seek 索引在有 stss 时以 stss 为准，缺 stss 时回退 codec 层关键帧。
+	StssPresent bool
 }
 
 // GopSegment 一个 GOP 段：视频样本区间 + 按时间对齐的音频样本区间（对齐上游 GopSegment）。

@@ -39,9 +39,14 @@ hong-guo-player-com.phoenix.read/
 ├── internal/
 │   ├── apppath/                # 应用数据目录解析（环境变量 / 用户目录）
 │   ├── api/                    # HTTP 业务接口（目录/搜索/详情/播放/弹幕/榜单…）
-│   └── media/                  # 流媒体与图片代理、本地缓存、HEIC/FFmpeg 处理
+│   └── media/                  # 流媒体解密 / 分段 / 代理与缓存
+│       ├── mp4box/             # 中立 MP4 盒解析模型（vmp4 复用）
+│       ├── ffmpeg_binding/      # ffmpeg dll 懒加载 / 符号 / ABI 镜像（vff、vffmse 共用）
+│       ├── vmp4/               # 纯 Go CENC-AES-CTR 解密 + 虚拟可寻址渐进 MP4 直喂
+│       ├── vff/                # ffmpeg 库内解密 + remux 成 fMP4，原生 <video>.src 直喂
+│       └── vffmse/             # ffmpeg 库内 demux，按需按秒 seek 出 fMP4，前端 MSE 消费
 ├── third_party/openhongguo/    # 协议 SDK（本地 vendored）
-├── lib/ffmpeg/                 # vff 路线运行期 ffmpeg 9.1.0 共享库 dll（Git LFS 管理）
+├── lib/ffmpeg/                 # vff / vffmse 路线运行期 ffmpeg 9.1.0 共享库 dll（Git LFS 管理）
 └── frontend/                   # Vue3 + Vite 前端（迁移自 openhongguo-web）
     ├── src/
     ├── package.json
@@ -169,9 +174,35 @@ Hong-Guo          Player        Phoenix
 - 剧集：`GET /api/series/{id}`、`/seasons`、`/recommend`、`/episodes/{episodeId}/danmaku`
 - 人物：`GET /api/person/{id}`、`/api/person/{id}/works`
 - 播放：`GET /api/episodes/{id}/play`、`GET /api/stream/{token}`
+- 播放路线：`GET /api/vmp4/play/{token}`、`GET /api/vff/play/{token}`、
+  `GET /api/vffmse/{token}/init`、`/play?seek_dts=<秒>`
 - 代理：`GET /api/img`（图片/HEIC）
 - 状态与维护：`GET /api/status`、`GET /api/health`、`POST /api/settings/signer`、
   `POST /api/device/reset`、`POST /api/cache/clear`
+
+## 播放路线（三条并行，可切换）
+
+播放器在后端维护三条**同级、并行、可互切**的解码路线；彼此之间不做自动回退、不设看门狗兜底。一条流同时具备多条路线时，前端路线下拉让用户选择。
+
+> 路线隔离：用户选中某条路线后，运行期失败只在该路线内部重试（退避到策略上限），随后就地抛出致命错误并标错，**不会**自动落到另一条路线（如 vffmse 不具备条件时不回退 vff / vmp4 / 直连）。切换到别的路线只能由用户在下拉里显式选择，触发整集重载或引擎热切换。
+
+| 路线 | 后端 | 前端 | 说明 |
+| --- | --- | --- | --- |
+| `vmp4` | 纯 Go 实现 CENC-AES-CTR 解密，按样本解密后回填成虚拟可寻址渐进 MP4 | 原生 `<video>.src` 直喂，浏览器按字节 Range 取片 | 不依赖 ffmpeg dll |
+| `vff` | ffmpeg 库内解密 + 库内 remux 成 fMP4 | 原生 `<video>.src` 直喂 | 依赖 `lib/ffmpeg` dll |
+| `vffmse` | ffmpeg 库内 demux（读包 / 解密 / 按秒 seek），续片链统一走 DTS 解码轴；前端传目标秒、后端在新会话内 seek 到关键帧后按需读出一片 fMP4；**不预切段、不出段清单、不回填**对外可寻址 MP4 | 前端 MSE `appendBuffer` 消费 init 段 + 按需分片 | 依赖 `lib/ffmpeg` dll；决策层参照 mpv |
+
+### vffmse 前端三层（可插拔）
+
+`frontend/src/media/vffmse/` 下按职责分三层，决策可在运行期替换，Engine 与 Transport 不随策略改动：
+
+- **Transport**（`transport.ts`）：只负责按 URL 取字节，init 段与 `play?seek_dts=` 两个通路，独立超时与中止信号；不含任何选片 / 淘汰 / 重试决策。
+- **Policy**（`policy.ts` + `mpvPolicy.ts`）：`DemuxPolicy` 接口封装预取下限、后向淘汰窗口、重试次数与退避、EoS 判定。首任实现 `MpvDemuxPolicy` 照搬 mpv demux 默认值（预读 1.0s、后向保留 60s 等）。未来可平行新增其它策略（如参照 VLC 的 `VlcDemuxPolicy`），实现同一接口即可替换。
+- **Engine**（`engine.ts`）：持有 MediaSource / 合并 SourceBuffer / 取片泵 / seek 重建 / 缓冲淘汰 / EoS 生命周期；只调用 Policy 与 Transport，不内置决策规则。
+
+> 说明：MSE 不能直接消费裸 `AVPacket`，仍需产出 fMP4 init 段（ftyp + moov）与分片（moof + mdat）；vffmse 去掉的只是 vff「回填成对外字节寻址 MP4」那层样本↔偏移对齐，容器封装层保留。
+>
+> 按需 seek 对齐 mpv `demux_seek_lavf`：前端把目标秒传给后端，后端参考流传 -1、秒换算 AV_TIME_BASE 微秒、带 `AVSEEK_FLAG_BACKWARD`（失败去 BACKWARD 重试一次，成功后 flush 丢内部缓冲），落点回退到不晚于目标的关键帧。单片边界：起点对齐关键帧；时长（≤2s）/字节（≤8MB）封顶仅作超长 GOP 兜底，达到上限后顺延到下一个关键帧再收片，不在非关键帧硬切。会话为方案甲（A2）：每个 play 请求新建一次 Demuxer，结束即关闭，不跨请求复用句柄。
 
 ## 备注
 

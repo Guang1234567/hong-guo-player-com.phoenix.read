@@ -228,6 +228,7 @@ func parseTrack(t *mp4.TrakBox) (*ParsedTrack, error) {
 		MediaHeaderBox: mediaHeaderBox,
 		CleanStsdBox:   cleanStsdBox,
 		Samples:        ms,
+		StssPresent:    !noStss,
 	}, nil
 }
 

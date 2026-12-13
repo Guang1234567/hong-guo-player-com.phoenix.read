@@ -77,7 +77,7 @@ const playbackRate = computed({
 const resumeSeconds = ref(0)
 // 整集重载（切路线 / 清晰度 / 播放模式）前是否暂停：装载新会话时保持暂停；切集时重置。
 const resumePaused = ref(false)
-const playMode = ref<'direct' | 'proxy'>(prefsStore.playbackMode)
+const playMode = ref<PlaybackMode>(prefsStore.playbackMode)
 
 const playerRef = ref<InstanceType<typeof SeamlessPlayer> | null>(null)
 
@@ -168,10 +168,49 @@ const canDownloadVMP4 = computed(() => !!activeStream.value?.vmp4_url)
 const canSwitchRemux = computed(
   () => !!activeStream.value?.vff_url && !!activeStream.value?.vmp4_url,
 )
+// vffmse 分段 MSE 路线（后端 libavformat demux + mpv 决策层）：独立第三条平级路线。
+const canVffMse = computed(() => !!activeStream.value?.vffmse_url)
+// 任意一条可切换路线具备时显示统一路线下拉。
+const canSwitchRoute = computed(() => canSwitchRemux.value || canVffMse.value)
+// 统一下拉当前值：选中 vffmse 时取 vffmse，否则取直喂 remux 偏好。
+const activeRoute = computed(() =>
+  prefsStore.playbackMode === 'vffmse' && canVffMse.value ? 'vffmse' : prefsStore.remuxRoute,
+)
+
+// 切到 vffmse：走 MSE 引擎热切换（switchEngine），不重建直喂连接。
+function switchToVffMse() {
+  if (prefsStore.playbackMode === 'vffmse') return
+  prefsStore.playbackMode = 'vffmse'
+  if (playerRef.value && activeStream.value) {
+    playerRef.value.switchEngine('vffmse')
+    return
+  }
+  if (currentEpisode.value) {
+    resumeSeconds.value = playerRef.value?.getCurrentTime() || 0
+    resumePaused.value = playerRef.value?.isPaused() ?? false
+    selectEpisode(currentEpisode.value, true)
+  }
+}
+
+// 统一路线切换：vff/vmp4 走直喂重载链路，vffmse 走 MSE 引擎热切换。
+function switchRoute(route: string) {
+  if (route === 'vffmse') {
+    switchToVffMse()
+    return
+  }
+  // 从 vffmse 切回直喂时复位 MSE 引擎偏好，避免工厂优先选 vffmse 压制直喂。
+  if (prefsStore.playbackMode === 'vffmse') prefsStore.playbackMode = 'proxy'
+  switchRemuxRoute(route as RemuxRoute)
+}
 
 // 切换 remux 路线（vff ffmpeg 库 / vmp4 纯 Go）：写入偏好后重建当前集，保留播放位置。
 function switchRemuxRoute(route: RemuxRoute) {
-  if (prefsStore.remuxRoute === route) return
+  // 当前实际会话：vffmse 为 MSE 引擎，直喂路线下 currentMode 为 null。
+  const curMode = playerRef.value?.currentMode() ?? null
+  // 仅当「当前已是同一直喂路线」才跳过；从 vffmse(MSE) 切来即便 remuxRoute 偏好值
+  // 相同（默认 vmp4）也要强制重建直喂，否则旧 MSE blob 会话不会被拆除。
+  const alreadyOnRoute = curMode !== 'vffmse' && prefsStore.remuxRoute === route
+  if (alreadyOnRoute) return
   prefsStore.remuxRoute = route
   if (currentEpisode.value) {
     const pausedNow = playerRef.value?.isPaused() ?? false
@@ -584,17 +623,18 @@ onBeforeUnmount(() => {
                 <option value="direct">前端直连</option>
               </select>
 
-              <!-- remux 路线切换：vff（ffmpeg 库）/ vmp4（纯 Go）；仅两条路线都具备时显示。 -->
+              <!-- 解码路线切换：vff（ffmpeg 库直喂）/ vmp4（纯 Go 直喂）/ vffmse（分段 MSE，mpv 决策层），三条同级并行。 -->
               <select
-                v-if="canSwitchRemux"
+                v-if="canSwitchRoute"
                 class="ctrl-select"
                 aria-label="解码路线"
-                :value="prefsStore.remuxRoute"
-                title="vff：ffmpeg 库内解密重封装；vmp4：纯 Go 按需解密"
-                @change="switchRemuxRoute(($event.target as HTMLSelectElement).value as RemuxRoute)"
+                :value="activeRoute"
+                title="vff：ffmpeg 库内解密重封装直喂；vmp4：纯 Go 按需解密直喂；vffmse：后端 demux 分段 + 前端 MSE"
+                @change="switchRoute(($event.target as HTMLSelectElement).value)"
               >
-                <option value="vff">ffmpeg 库</option>
-                <option value="vmp4">纯 Go</option>
+                <option v-if="activeStream?.vff_url" value="vff">ffmpeg 库</option>
+                <option v-if="activeStream?.vmp4_url" value="vmp4">纯 Go</option>
+                <option v-if="activeStream?.vffmse_url" value="vffmse">MSE·mpv</option>
               </select>
 
               <button

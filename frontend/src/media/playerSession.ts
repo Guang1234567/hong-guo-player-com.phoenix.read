@@ -371,7 +371,12 @@ export function createPlayerSession(
     },
 
     seekTo(sec: number) {
-      ctx.seekTo(sec)
+      // MSE 分片流引擎走显式重建 seek（不被浏览器钳回）；未实现再回退原生 currentTime。
+      if (adapter.seekTo) {
+        adapter.seekTo(sec)
+      } else {
+        ctx.seekTo(sec)
+      }
     },
 
     play() {

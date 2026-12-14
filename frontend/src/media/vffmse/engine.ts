@@ -62,9 +62,11 @@ export function createVffMseEngine(ctx: SessionContext, deps: VffMseEngineDeps =
     ended: false,
     needDropBuffers: false,
     failCount: 0,
-    /** 上一片回传的下一视频关键帧 DTS 解码轴秒；<0 表示无锚点（到结尾或空档 seek 后失效）。 */
-    nextKeySec: -1,
-    /** 后端已读到 EOF（回传 nextKey<0）：无下一片，播到缓冲尾即结束，不再回源。 */
+    /** 上一片回传的下一视频关键帧 PTS 呈现轴秒；<0 表示无锚点（到结尾或空档 seek 后失效）。 */
+    nextKeyPts: -1,
+    /** 同一关键帧 PTS 原始流刻度整数；下一片无损 seek_tick 喂库，不经秒浮点往返。<0 无锚点。 */
+    nextKeyPtsTick: -1,
+    /** 后端已读到 EOF（回传 nextKeyPts<0）：无下一片，播到缓冲尾即结束，不再回源。 */
     atEnd: false,
     /** 首片媒体帧是否已追加成功；此前浏览器复位 currentTime 派发的 seeking 属起播抖动，不参与 seek 判定。 */
     firstMediaAppended: false,
@@ -109,12 +111,12 @@ export function createVffMseEngine(ctx: SessionContext, deps: VffMseEngineDeps =
   }
 
   /**
-   * 续片锚点：优先用后端回传的下一关键帧 DTS 秒；锚点缺失或已落在缓冲尾之后过远时，
-   * 回退到缓冲尾。全链路走解码轴，不回退到上一已缓冲 GOP。
+   * 续片锚点：优先用后端回传的下一关键帧 PTS 秒（与 currentTime/buffered 同轴）；锚点
+   * 缺失或已落在缓冲尾之后过远时，回退到缓冲尾。不回退到上一已缓冲 GOP。
    */
   function anchorNextKey(buffered: number): number {
-    if (state.nextKeySec >= 0 && state.nextKeySec > buffered - EDGE_TOLERANCE) {
-      return state.nextKeySec
+    if (state.nextKeyPts >= 0 && state.nextKeyPts > buffered - EDGE_TOLERANCE) {
+      return state.nextKeyPts
     }
     return buffered
   }
@@ -168,6 +170,7 @@ export function createVffMseEngine(ctx: SessionContext, deps: VffMseEngineDeps =
         /* ignore */
       }
       state.pendingSeekSec = 0
+      return
     }
   }
 
@@ -212,31 +215,32 @@ export function createVffMseEngine(ctx: SessionContext, deps: VffMseEngineDeps =
     return state.transport
   }
 
-  async function appendPlay(seekSec: number, token: number): Promise<void> {
+  async function appendPlay(targetSec: number, tick: number, token: number): Promise<void> {
     const sb = state.sb
     if (state.inFlight || !sb) return
     state.inFlight = true
     try {
-      const result = await ensureTransport().fetchPlay(seekSec)
+      const result = await ensureTransport().fetchPlay({ ptsSec: targetSec, tick })
       if (ctx.destroyed || token !== state.seekToken) return
       // 不做前置 GOP 去重：相邻分片的边界关键帧按后端 cut-here 归属下一片，贴边帧交给
       // MSE / 解码器自然对齐；Engine 只追加，不按时间轴判重、不跨缺口修补（对齐 mpv
-      // demux 连续队列语义）。锚点与 atEnd 只采纳后端回传的 nextKey。
+      // demux 连续队列语义）。锚点与 atEnd 只采纳后端回传的 nextKey（PTS）。
       // fMP4 单片被 muxer 基准化到片内近 0，需把本片对齐回全局解码位置：append 前按回传的
-      // DTS 解码轴起点秒设 timestampOffset（MSE 标准分片对齐做法）；片内首包的微小相对
-      // 偏移由解码器容错。offset 是持久属性，每片按本片起点覆盖重设。
-      if (result.segStartSec >= 0) {
+      // DTS 解码轴起点秒设 timestampOffset（MSE 标准分片对齐做法，与 tfdt 同轴）；片内首包
+      // 的微小相对偏移由解码器容错。offset 是持久属性，每片按本片起点覆盖重设。
+      if (result.segStartDtsSec >= 0) {
         if (sb.updating) await waitUpdateEnd(sb)
         if (ctx.destroyed || token !== state.seekToken) return
-        sb.timestampOffset = result.segStartSec
+        sb.timestampOffset = result.segStartDtsSec
       }
       await ctx.appendBytes(sb, result.bytes)
       if (ctx.destroyed || token !== state.seekToken) return
       // 锚点只在本片成功追加后更新；失配/销毁的旧片不影响新会话锚点。
       state.firstMediaAppended = true
-      state.nextKeySec = result.nextKeySec
-      state.atEnd = result.nextKeySec < 0
-      console.log(`[vffmse-append] dts=${seekSec.toFixed(2)} startDts=${result.segStartSec.toFixed(2)} bytes=${result.bytes.byteLength} nextKey=${result.nextKeySec.toFixed(2)}`)
+      state.nextKeyPts = result.nextKeyPtsSec
+      state.nextKeyPtsTick = result.nextKeyPtsTick
+      state.atEnd = result.nextKeyPtsSec < 0
+      console.log(`[vffmse-append] pts=${targetSec.toFixed(2)} tick=${tick} startDts=${result.segStartDtsSec.toFixed(2)} bytes=${result.bytes.byteLength} nextKeyPts=${result.nextKeyPtsSec.toFixed(2)} nextTick=${result.nextKeyPtsTick}`)
       maybeApplyPendingSeek()
     } finally {
       state.inFlight = false
@@ -279,10 +283,11 @@ export function createVffMseEngine(ctx: SessionContext, deps: VffMseEngineDeps =
         }
 
         let target = -1
+        let targetTick = -1
         const seg = segmentAt(now)
         const covered = seg !== null
 
-        // 后端已读到 EOF（nextKey<0）：后续无数据，不再回源。EOS 是「无更多数据」的
+        // 后端已读到 EOF（nextKeyPts<0）：后续无数据，不再回源。EOS 是「无更多数据」的
         // 声明，不要求播放头贴近缓冲尾——末段音视频末帧对齐缺口可能让播放头停在距尾
         // 一小段，贴边条件会卡住永不 EOS、永不触发 ended（片尾死锁）。只要 SB 不在
         // 更新中就结束流，浏览器播完已缓冲帧后自然出 ended；updating 中则本轮跳过，
@@ -311,20 +316,34 @@ export function createVffMseEngine(ctx: SessionContext, deps: VffMseEngineDeps =
             : -1
 
         if (seekTarget >= 0) {
-          target = seekTarget
+          // 目标落在两片 GOP 间隙时（本片末帧 < 目标 < 下一首帧），按秒 BACKWARD 会重复
+          // 回退到前一关键帧、永远跨不过去。本片已回传前方边界关键帧锚点时，优先无损
+          // 带 tick 直接取下一 GOP；锚点缺失（重建首片，锚点已清）才按目标秒回源。
+          if (
+            state.nextKeyPtsTick >= 0 &&
+            state.nextKeyPts > state.pendingSeekSec - EDGE_TOLERANCE
+          ) {
+            target = state.nextKeyPts
+            targetTick = state.nextKeyPtsTick
+          } else {
+            target = seekTarget
+          }
         } else if (!covered) {
-          // 播放头脱离所有缓冲段（真空档 / GOP 边界缺口）：优先锚定前方下一关键帧 DTS，
+          // 播放头脱离所有缓冲段（真空档 / GOP 边界缺口）：优先锚定前方下一关键帧 PTS，
           // 向前补片；无前方锚点才按当前秒 seek，避免回头落进旧已缓冲 GOP 原地打转。
-          if (state.nextKeySec >= 0 && state.nextKeySec > now + EDGE_TOLERANCE) {
-            target = state.nextKeySec
+          if (state.nextKeyPts >= 0 && state.nextKeyPts > now + EDGE_TOLERANCE) {
+            target = state.nextKeyPts
+            targetTick = state.nextKeyPtsTick
           } else {
             target = now
-            state.nextKeySec = -1
+            state.nextKeyPts = -1
+            state.nextKeyPtsTick = -1
           }
         } else if (policy.shouldPrefetchAhead(now, seg.end)) {
           // 预取按「播放头所在段的尾部」判，不能用最远一段的尾部。前端只负责追加，
           // 不做跨缺口前跳修补（mpv 连续队列无此步）；续片锚定后端回传的下一关键帧。
           target = anchorNextKey(buffered)
+          targetTick = state.nextKeyPtsTick
         } else {
           // 当前段余量够：若补到整集结尾则 EoS，否则停泵等 timeupdate / waiting。
           if (policy.shouldEnded(now, buffered, currentDuration())) {
@@ -345,13 +364,17 @@ export function createVffMseEngine(ctx: SessionContext, deps: VffMseEngineDeps =
         }
 
         await evictOldBuffers(now)
-        if (ctx.destroyed || token !== state.seekToken) break
+        if (ctx.destroyed || token !== state.seekToken) {
+          break
+        }
 
         try {
-          await appendPlay(target, token)
+          await appendPlay(target, targetTick, token)
           state.failCount = 0
         } catch (e) {
-          if (ctx.destroyed || token !== state.seekToken || (e as Error)?.name === 'AbortError') break
+          if (ctx.destroyed || token !== state.seekToken || (e as Error)?.name === 'AbortError') {
+            break
+          }
           state.failCount++
           if (state.failCount <= policy.maxRetries()) {
             await sleep(policy.backoffMs(state.failCount))
@@ -400,7 +423,8 @@ export function createVffMseEngine(ctx: SessionContext, deps: VffMseEngineDeps =
     state.ended = false
     state.inFlight = false
     state.needDropBuffers = true
-    state.nextKeySec = -1
+    state.nextKeyPts = -1
+    state.nextKeyPtsTick = -1
     state.atEnd = false
     state.pendingSeekSec = target
     schedulePump()
@@ -493,7 +517,8 @@ export function createVffMseEngine(ctx: SessionContext, deps: VffMseEngineDeps =
     state.inFlight = false
     state.pendingSeekSec = 0
     state.failCount = 0
-    state.nextKeySec = -1
+    state.nextKeyPts = -1
+    state.nextKeyPtsTick = -1
     state.atEnd = false
   }
 

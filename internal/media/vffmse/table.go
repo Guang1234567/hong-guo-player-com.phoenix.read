@@ -6,10 +6,10 @@ import (
 
 // frameAnchor 一个视频关键帧在两条时间轴上的锚点（秒）。
 //
-// 解码轴 DTS：样本表 Dts / timescale，MSE tfdt / timestampOffset / 片内归一化基准都认这条轴；
-// vffmse 续片链（请求锚点 / 起点回传 / 去重）统一走这条轴。
-// 呈现轴 PTS：(Dts + CtsOffset) / timescale，仅在表内核对 / 诊断日志中对照使用。
-// I 帧作为随机接入点通常 CtsOffset ≈ 0；B 帧重排才产生非零合成偏移。
+// 呈现轴 PTS：(Dts + CtsOffset) / timescale，是喂库 seek 入参、续片锚点与前端
+// currentTime/buffered 的同口径轴；vffmse 续片链走这条轴。
+// 解码轴 DTS：样本表 Dts / timescale，仅用于 fMP4 tfdt / timestampOffset 分片对齐与
+// 诊断对照。I 帧作为随机接入点通常 CtsOffset ≈ 0；B 帧重排才产生非零合成偏移。
 type frameAnchor struct {
 	sampleIndex int
 	dtsSec      float64
@@ -34,10 +34,10 @@ func samplePtsSec(s mp4box.Mp4Sample, timescale uint32) float64 {
 	return float64(int64(s.Dts)+int64(s.CtsOffset)) / float64(timescale)
 }
 
-// locateKeyFrame 按呈现轴目标秒在静态样本表上做向后定位：取不晚于目标的最近一个关键帧
-// 作为落点 hit；next 为其后第一个关键帧（到尾为 nil）。仅用于表内核对 / 探针日志，不决定
-// 喂库 seek 入参。遍历按样本表解码序（DTS 序）比较 PTS。表不可用、无视频轨或 timescale
-// 非法时 ok=false。
+// locateKeyFrame 按呈现轴 PTS 目标秒在静态样本表上做向后定位：取不晚于目标的最近一个
+// 关键帧作为落点 hit；next 为其后第一个关键帧（到尾为 nil）。仅用于表内核对 / 探针日志，
+// 不决定喂库 seek 入参。遍历按样本表解码序（DTS 序）比较 PTS。表不可用、无视频轨或
+// timescale 非法时 ok=false。
 func locateKeyFrame(m *mp4box.ParsedMp4, targetPtsSec float64) (hit frameAnchor, next *frameAnchor, ok bool) {
 	if m == nil || m.VideoTrack == nil || m.VideoTrack.Timescale == 0 {
 		return hit, nil, false

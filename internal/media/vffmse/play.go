@@ -30,19 +30,23 @@ const (
 	audioGraceSec = 0.05
 )
 
-// ServePlay 按需播放入口：续片链统一走解码轴 DTS。入参 seekDts 为目标关键帧的 DTS 秒，
-// 在新会话内现场 seek，从落点关键帧顺序读出一片 fMP4（moof+mdat）回吐。方案甲：每请求
-// 新建 Demuxer，结束即关闭，不跨请求复用会话。
+// ServePlay 按需播放入口：方案甲每请求新建 Demuxer，结束即关闭，不跨请求复用会话。
 //
-// 排查口径（#148）：摘掉 BACKWARD 方向标志与失败重试容错，flags=0 让库按默认方向落点；
-// 整条续片链（请求锚点、起点回传、去重、下一关键帧）只走 DTS 解码轴，不引入 PTS 第二轴，
-// 静态样本表仅作落点核对日志，不参与 seek 入参。
+// 时间轴口径（探针坐实，对齐 mpv demux_seek_lavf）：
+//   - 喂库入参是呈现轴 **PTS**：av_seek_frame 契约承诺入参为 PTS，按视频流 timebase
+//     刻度换算后以 PTS + AVSEEK_FLAG_BACKWARD 调库；前端 currentTime 即 PTS 口径，直接传入。
+//   - 分片起点回传走解码轴 **DTS**：fMP4 tfdt baseMediaDecodeTime 是解码时间，前端用
+//     timestampOffset 按本片首包全局 DTS 对齐；这条轴只服务分片对齐，不作为 seek 入参。
+//   - 续片锚点回传 **PTS**：边界关键帧的呈现秒，前端作为下一片 seek_pts 发回后端。
 //
-// 响应头 X-Next-Key-Sec 回传本片之后的下一个视频关键帧 **DTS 解码轴秒**（无则不写）。
-func (m *Manager) ServePlay(w http.ResponseWriter, r *http.Request, src Source, seekDts float64) {
+// 响应头：X-Seg-Start-Dts-Sec 本片起点解码轴 DTS 秒（timestampOffset 对齐）；
+// X-Next-Key-Pts-Sec 本片之后下一视频关键帧 PTS 呈现秒（仅前端水位/currentTime 同轴比较）；
+// X-Next-Key-Pts-Tick 同一关键帧 PTS 的原始流刻度整数（下一片无损回传 seek_tick 喂库，
+// 不经「刻度→秒→刻度」浮点往返——往返会把关键帧刻度压低，BACKWARD 错退上一 GOP）。
+func (m *Manager) ServePlay(w http.ResponseWriter, r *http.Request, src Source, seekPts float64, seekTick int64) {
 	dem, err := binding.OpenDemuxer(m.dllDir, src.URL, binding.OpenConfig{KeyHex: src.KeyHex})
 	if err != nil {
-		m.backend.Logf("vffmse play open episode=%s dts=%.2f: %v", src.EpisodeID, seekDts, err)
+		m.backend.Logf("vffmse play open episode=%s pts=%.2f: %v", src.EpisodeID, seekPts, err)
 		http.Error(w, "vffmse play unavailable", http.StatusBadGateway)
 		return
 	}
@@ -50,7 +54,7 @@ func (m *Manager) ServePlay(w http.ResponseWriter, r *http.Request, src Source, 
 
 	vIdx, err := dem.VideoStreamIndex()
 	if err != nil {
-		m.backend.Logf("vffmse play video stream episode=%s dts=%.2f: %v", src.EpisodeID, seekDts, err)
+		m.backend.Logf("vffmse play video stream episode=%s pts=%.2f: %v", src.EpisodeID, seekPts, err)
 		http.Error(w, "vffmse play unavailable", http.StatusBadGateway)
 		return
 	}
@@ -61,20 +65,26 @@ func (m *Manager) ServePlay(w http.ResponseWriter, r *http.Request, src Source, 
 		aIdx = ai
 	}
 
-	// 静态样本表仅用于落点核对 / 探针日志，不决定喂库的 seek 入参。
-	tableHit, tableNext, haveTable := m.lookupTable(r.Context(), src, seekDts)
+	// 静态样本表仅用于落点核对 / 探针日志，不决定喂库的 seek 入参；表按呈现轴 PTS 定位。
+	tableHit, tableNext, haveTable := m.lookupTable(r.Context(), src, seekPts)
 
 	tbNum, tbDen := streamTimeBase(dem, vIdx)
-	// 全链路 DTS：入参 seekDts 即解码轴秒，按视频流 timebase 刻度喂指定流；负值 clamp 到 0。
-	seekSec := seekDts
-	if seekSec < 0 {
-		seekSec = 0
+	// 喂库入参 PTS：优先无损刻度锚点 seekTick（上一片 boundary 关键帧原始 PTS 刻度，
+	// 原样喂库，不做秒→刻度换算）；无刻度时由呈现轴目标秒 seekPts 按流 timebase 换算。
+	var seekTs int64
+	if seekTick >= 0 {
+		seekTs = seekTick
+	} else {
+		seekSec := seekPts
+		if seekSec < 0 {
+			seekSec = 0
+		}
+		seekTs = int64(seekSec * float64(tbDen) / float64(tbNum))
 	}
-	seekTs := int64(seekSec * float64(tbDen) / float64(tbNum))
-	// flags=0：不挂 BACKWARD、不做失败去标志重试，先观察库在单一 DTS 轴上的原始落点。
-	if err := dem.Seek(vIdx, seekTs, 0); err != nil {
-		m.backend.Logf("vffmse play seek episode=%s dts=%.2f ts=%d tb=%d/%d: %v",
-			src.EpisodeID, seekDts, seekTs, tbNum, tbDen, err)
+	// BACKWARD：落到不晚于目标的最近关键帧（mpv 同方向）；库内按 PTS 契约折减索引。
+	if err := dem.Seek(vIdx, seekTs, binding.SeekBackward); err != nil {
+		m.backend.Logf("vffmse play seek episode=%s pts=%.2f tick=%d ts=%d tb=%d/%d: %v",
+			src.EpisodeID, seekPts, seekTick, seekTs, tbNum, tbDen, err)
 		http.Error(w, "vffmse play seek failed", http.StatusBadGateway)
 		return
 	}
@@ -83,10 +93,10 @@ func (m *Manager) ServePlay(w http.ResponseWriter, r *http.Request, src Source, 
 	if haveTable {
 		// 静态表仅作落点核对：不决定喂库 seek 入参。取证容器 stss 存在性与同步样本占比，
 		// 区分「stss 同步」与「缺 stss 默认全 true」；不再每请求打全量 sync 列表。
-		nextDts := -1.0
+		nextPts := -1.0
 		nextSync := false
 		if tableNext != nil {
-			nextDts = tableNext.dtsSec
+			nextPts = tableNext.ptsSec
 			nextSync = tableNext.isSync
 		}
 		stssPresent, syncCount, total := false, 0, 0
@@ -100,24 +110,24 @@ func (m *Manager) ServePlay(w http.ResponseWriter, r *http.Request, src Source, 
 				}
 			}
 		}
-		m.backend.Logf("vffmse table episode=%s seek=%.2f hitDts=%.2f hitPts=%.2f cts=%d nextDts=%.2f nextSync=%v stss=%v sync=%d/%d",
-			src.EpisodeID, seekDts, tableHit.dtsSec, tableHit.ptsSec, tableHit.ctsOffset, nextDts, nextSync, stssPresent, syncCount, total)
+		m.backend.Logf("vffmse table episode=%s seekPts=%.2f hitDts=%.2f hitPts=%.2f cts=%d nextPts=%.2f nextSync=%v stss=%v sync=%d/%d",
+			src.EpisodeID, seekPts, tableHit.dtsSec, tableHit.ptsSec, tableHit.ctsOffset, nextPts, nextSync, stssPresent, syncCount, total)
 	}
 
 	mx, err := NewFragmentMuxer(dem)
 	if err != nil {
-		m.backend.Logf("vffmse play muxer episode=%s dts=%.2f: %v", src.EpisodeID, seekDts, err)
+		m.backend.Logf("vffmse play muxer episode=%s pts=%.2f: %v", src.EpisodeID, seekPts, err)
 		http.Error(w, "vffmse play unavailable", http.StatusBadGateway)
 		return
 	}
 	defer mx.Close()
 
-	segStartDtsSec, nextKeySec, err := feedPlaySegment(dem, mx, vIdx, aIdx, seekDts, func(format string, args ...any) {
-		m.backend.Logf("vffmse play episode=%s dts=%.2f "+format,
-			append([]any{src.EpisodeID, seekDts}, args...)...)
+	segStartDtsSec, nextKeyPtsSec, nextKeyPtsTick, err := feedPlaySegment(dem, mx, vIdx, aIdx, seekPts, func(format string, args ...any) {
+		m.backend.Logf("vffmse play episode=%s pts=%.2f "+format,
+			append([]any{src.EpisodeID, seekPts}, args...)...)
 	})
 	if err != nil {
-		m.backend.Logf("vffmse play feed episode=%s dts=%.2f: %v", src.EpisodeID, seekDts, err)
+		m.backend.Logf("vffmse play feed episode=%s pts=%.2f: %v", src.EpisodeID, seekPts, err)
 		http.Error(w, "vffmse play unavailable", http.StatusBadGateway)
 		return
 	}
@@ -125,42 +135,47 @@ func (m *Manager) ServePlay(w http.ResponseWriter, r *http.Request, src Source, 
 	mx.Close() // 先关闭刷出库内缓冲，再剥离 moof/mdat。
 	data := mx.FragBytes()
 	if len(data) == 0 {
-		m.backend.Logf("vffmse play empty episode=%s dts=%.2f", src.EpisodeID, seekDts)
+		m.backend.Logf("vffmse play empty episode=%s pts=%.2f", src.EpisodeID, seekPts)
 		http.Error(w, "vffmse play empty", http.StatusBadGateway)
 		return
 	}
-	// 全 DTS 轴回传：X-Seg-Start-Dts-Sec 本片起点解码轴秒（timestampOffset 对齐 + 去重判定）；
-	// X-Next-Key-Sec 下一边界关键帧解码轴秒（下一片 seek_dts 锚点）。
+	// 分轴回传：X-Seg-Start-Dts-Sec 本片起点解码轴 DTS 秒（timestampOffset 对齐）；
+	// X-Next-Key-Pts-Sec 下一边界关键帧呈现轴 PTS 秒（仅前端水位比较）；
+	// X-Next-Key-Pts-Tick 同帧 PTS 原始刻度整数（下一片无损 seek_tick 喂库）。
 	if segStartDtsSec >= 0 {
 		w.Header().Set("X-Seg-Start-Dts-Sec", strconv.FormatFloat(segStartDtsSec, 'f', 3, 64))
 	}
-	if nextKeySec >= 0 {
-		w.Header().Set("X-Next-Key-Sec", strconv.FormatFloat(nextKeySec, 'f', 3, 64))
+	if nextKeyPtsSec >= 0 {
+		w.Header().Set("X-Next-Key-Pts-Sec", strconv.FormatFloat(nextKeyPtsSec, 'f', 3, 64))
+	}
+	if nextKeyPtsTick >= 0 {
+		w.Header().Set("X-Next-Key-Pts-Tick", strconv.FormatInt(nextKeyPtsTick, 10))
 	}
 	w.Header().Set("Content-Type", "video/mp4")
 	w.Header().Set("Cache-Control", "private, max-age=1800")
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	_, _ = w.Write(data)
-	m.backend.Logf("vffmse play episode=%s dts=%.2f bytes=%d startDts=%.2f nextKey=%.2f",
-		src.EpisodeID, seekDts, len(data), segStartDtsSec, nextKeySec)
+	m.backend.Logf("vffmse play episode=%s pts=%.2f bytes=%d startDts=%.2f nextKeyPts=%.2f nextTick=%d",
+		src.EpisodeID, seekPts, len(data), segStartDtsSec, nextKeyPtsSec, nextKeyPtsTick)
 }
 
 // feedPlaySegment 从当前 seek 位置喂到本片边界：已喂视频包后再遇视频关键帧即收片；
 // 累计时长/字节达到上限后顺延到下一个关键帧收片。音频包随视频片一起喂入；被丢弃
-// 轨由调用侧 unref。logf 为诊断日志回调（可为 nil）。seekDts 为本次请求的解码轴目标秒
-// （仅日志与落点参考）。
+// 轨由调用侧 unref。logf 为诊断日志回调（可为 nil）。seekPts 为本次请求的呈现轴 PTS
+// 目标秒（仅日志与落点参考）。
 //
-// 返回 segStartDtsSec：本片首个视频包的 **DTS 解码轴秒**（offset 对齐 + 去重判定，全链路
-// 单一解码轴）；nextKeySec：收片时跳出本片的那个视频关键帧 **DTS 解码轴秒**（下一片
-// seek_dts 锚点）；读到 EOF 或无下一关键帧时 nextKeySec 返回 -1。
+// 返回 segStartDtsSec：本片首个视频包的 **DTS 解码轴秒**（MSE timestampOffset 对齐，
+// 与分片 tfdt 解码基准同轴）；nextKeyPtsSec：收片时跳出本片的那个视频关键帧 **PTS 呈现
+// 轴秒**（前端水位比较用）；nextKeyPtsTick：同一关键帧 **PTS 原始流刻度整数**（下一片
+// 无损回传喂库）；读到 EOF 或无下一关键帧时两者均返回 -1。
 func feedPlaySegment(
 	dem *binding.Demuxer,
 	mx *FragmentMuxer,
 	vIdx int,
 	aIdx int,
-	seekDts float64,
+	seekPts float64,
 	logf func(format string, args ...any),
-) (segStartDtsSec, nextKeySec float64, err error) {
+) (segStartDtsSec, nextKeyPtsSec float64, nextKeyPtsTick int64, err error) {
 	lib := dem.Lib()
 	fedVideo := false
 	tbNum, tbDen := streamTimeBase(dem, vIdx)
@@ -188,9 +203,9 @@ func feedPlaySegment(
 					gap := lastAudioPtsSec - lastVideoPtsSec
 					logf("tail video=%.2f audio=%.2f gap(a-v)=%.2f", lastVideoPtsSec, lastAudioPtsSec, gap)
 				}
-				return segStartDtsSec, -1, nil
+				return segStartDtsSec, -1, -1, nil
 			}
-			return segStartDtsSec, -1, binding.NewFatalError("av_read_frame", int32(ret))
+			return segStartDtsSec, -1, -1, binding.NewFatalError("av_read_frame", int32(ret))
 		}
 
 		p := (*binding.AvPacket)(unsafe.Pointer(dem.Pkt()))
@@ -213,12 +228,13 @@ func feedPlaySegment(
 			// 库落在哪帧就从哪帧起片，保留库原始落点观察。
 		}
 
-		// 边界关键帧：本片已出视频包后再遇关键帧，说明当前 GOP 已收完。方案 A 实验口径：
-		// 不把该边界帧写进本片尾部，本片停在上一 GOP 末帧；该帧留给下一片按 nextSec
-		// seek 起片。全 DTS 口径：nextSec 取该帧 **DTS 解码轴秒**，前端把它作为下一片
-		// seek_dts 发回后端，续片链与起点回传、去重判定都走解码轴，不引入 PTS 第二轴。
+		// 边界关键帧：本片已出视频包后再遇关键帧，说明当前 GOP 已收完。该帧不写进本片
+		// 尾部，留给下一片起片。锚点走呈现轴 **PTS**：原始刻度 nextTick 无损回传喂库
+		// （seek_tick），秒值 nextSec 仅给前端做水位/currentTime 同轴比较。
 		if inIdx == vIdx && (p.Flags&binding.PktFlagKey) != 0 && fedVideo {
-			nextSec := dtsToSec(p.DTS, tbNum, tbDen)
+			nextSec := ptsToSec(p.PTS, tbNum, tbDen)
+			nextDtsSec := dtsToSec(p.DTS, tbNum, tbDen)
+			nextTick := p.PTS
 			// 诊断：解析边界包首个 NAL 单元的真实类型，核对容器 key 标记与编码接入点
 			// （IDR 19/20 vs CRA 21 vs TRAIL 0/1）是否一致；仅读负载，不留存拷贝。
 			nalTyp, nalName, nalOk := hevcNALType(packetPayload(p))
@@ -228,10 +244,10 @@ func feedPlaySegment(
 			}
 			if logf != nil {
 				logf("boundary keyframe pts=%d dts=%d ptsSec=%.2f dtsSec=%.2f nal=%s cut-here",
-					p.PTS, p.DTS, ptsToSec(p.PTS, tbNum, tbDen), nextSec, nalDesc)
+					p.PTS, p.DTS, nextSec, nextDtsSec, nalDesc)
 			}
 			lib.PacketUnref(dem.Pkt())
-			return segStartDtsSec, nextSec, nil
+			return segStartDtsSec, nextSec, nextTick, nil
 		}
 
 		if logf != nil && inIdx == vIdx && !fedVideo {
@@ -282,7 +298,7 @@ func feedPlaySegment(
 
 		if err := mx.WriteRawPacket(dem.Pkt(), inIdx); err != nil {
 			lib.PacketUnref(dem.Pkt())
-			return segStartDtsSec, -1, err
+			return segStartDtsSec, -1, -1, err
 		}
 		if inIdx == vIdx {
 			fedVideo = true
@@ -323,14 +339,14 @@ func feedPlaySegment(
 	}
 }
 
-// lookupTable 取静态样本表并在目标秒附近定位关键帧，仅作落点核对 / 探针日志，不决定
-// 喂库 seek 入参；无表 / 不可定位返回 ok=false。
-func (m *Manager) lookupTable(ctx context.Context, src Source, targetSec float64) (hit frameAnchor, next *frameAnchor, ok bool) {
+// lookupTable 取静态样本表并在呈现轴 PTS 目标秒附近定位关键帧，仅作落点核对 / 探针日志，
+// 不决定喂库 seek 入参；无表 / 不可定位返回 ok=false。
+func (m *Manager) lookupTable(ctx context.Context, src Source, targetPtsSec float64) (hit frameAnchor, next *frameAnchor, ok bool) {
 	parsed, err := m.parsedTable(ctx, src)
 	if err != nil || parsed == nil {
 		return hit, nil, false
 	}
-	h, n, good := locateKeyFrame(parsed, targetSec)
+	h, n, good := locateKeyFrame(parsed, targetPtsSec)
 	return h, n, good
 }
 

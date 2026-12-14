@@ -48,7 +48,7 @@ func TestServePipelineLocalMP4(t *testing.T) {
 
 	// 从开头按需取一片：moof + mdat，不含 ftyp/moov。
 	rf := httptest.NewRecorder()
-	m.ServePlay(rf, httptest.NewRequest("GET", "/play?seek_dts=0", nil), src, 0)
+	m.ServePlay(rf, httptest.NewRequest("GET", "/play?seek_pts=0", nil), src, 0, -1)
 	if rf.Code != 200 {
 		t.Fatalf("play status=%d body=%s", rf.Code, rf.Body.String())
 	}
@@ -63,7 +63,7 @@ func TestServePipelineLocalMP4(t *testing.T) {
 
 	// 中段按需取一片。
 	rm := httptest.NewRecorder()
-	m.ServePlay(rm, httptest.NewRequest("GET", "/play?seek_dts=15", nil), src, 15)
+	m.ServePlay(rm, httptest.NewRequest("GET", "/play?seek_pts=15", nil), src, 15, -1)
 	if rm.Code != 200 {
 		t.Fatalf("play mid status=%d body=%s", rm.Code, rm.Body.String())
 	}

@@ -175,7 +175,7 @@ Hong-Guo          Player        Phoenix
 - 人物：`GET /api/person/{id}`、`/api/person/{id}/works`
 - 播放：`GET /api/episodes/{id}/play`、`GET /api/stream/{token}`
 - 播放路线：`GET /api/vmp4/play/{token}`、`GET /api/vff/play/{token}`、
-  `GET /api/vffmse/{token}/init`、`/play?seek_dts=<秒>`
+  `GET /api/vffmse/{token}/init`、`/play?seek_tick=<刻度>` 或 `/play?seek_pts=<秒>`
 - 代理：`GET /api/img`（图片/HEIC）
 - 状态与维护：`GET /api/status`、`GET /api/health`、`POST /api/settings/signer`、
   `POST /api/device/reset`、`POST /api/cache/clear`
@@ -190,13 +190,13 @@ Hong-Guo          Player        Phoenix
 | --- | --- | --- | --- |
 | `vmp4` | 纯 Go 实现 CENC-AES-CTR 解密，按样本解密后回填成虚拟可寻址渐进 MP4 | 原生 `<video>.src` 直喂，浏览器按字节 Range 取片 | 不依赖 ffmpeg dll |
 | `vff` | ffmpeg 库内解密 + 库内 remux 成 fMP4 | 原生 `<video>.src` 直喂 | 依赖 `lib/ffmpeg` dll |
-| `vffmse` | ffmpeg 库内 demux（读包 / 解密 / 按秒 seek），续片链统一走 DTS 解码轴；前端传目标秒、后端在新会话内 seek 到关键帧后按需读出一片 fMP4；**不预切段、不出段清单、不回填**对外可寻址 MP4 | 前端 MSE `appendBuffer` 消费 init 段 + 按需分片 | 依赖 `lib/ffmpeg` dll；决策层参照 mpv |
+| `vffmse` | ffmpeg 库内 demux（读包 / 解密 / 按需 seek）；喂库入参与续片锚点走呈现轴 PTS（对齐 mpv `demux_seek_lavf` 喂 PTS + BACKWARD）。续片锚点回传边界关键帧 **PTS 原始流刻度**（`seek_tick` 无损喂库，不经秒浮点往返——往返会压低刻度致 BACKWARD 错退上一 GOP）；秒值仅给前端水位比较。分片起点回传 DTS 仅作 MSE `timestampOffset` 对齐；后端在新会话内 seek 到关键帧后按需读出一片 fMP4；**不预切段、不出段清单、不回填**对外可寻址 MP4 | 前端 MSE `appendBuffer` 消费 init 段 + 按需分片 | 依赖 `lib/ffmpeg` dll；决策层参照 mpv |
 
 ### vffmse 前端三层（可插拔）
 
 `frontend/src/media/vffmse/` 下按职责分三层，决策可在运行期替换，Engine 与 Transport 不随策略改动：
 
-- **Transport**（`transport.ts`）：只负责按 URL 取字节，init 段与 `play?seek_dts=` 两个通路，独立超时与中止信号；不含任何选片 / 淘汰 / 重试决策。
+- **Transport**（`transport.ts`）：只负责按 URL 取字节，init 段与 `play`（`seek_tick` 刻度锚点 / `seek_pts` 秒）通路，独立超时与中止信号；不含任何选片 / 淘汰 / 重试决策。
 - **Policy**（`policy.ts` + `mpvPolicy.ts`）：`DemuxPolicy` 接口封装预取下限、后向淘汰窗口、重试次数与退避、EoS 判定。首任实现 `MpvDemuxPolicy` 照搬 mpv demux 默认值（预读 1.0s、后向保留 60s 等）。未来可平行新增其它策略（如参照 VLC 的 `VlcDemuxPolicy`），实现同一接口即可替换。
 - **Engine**（`engine.ts`）：持有 MediaSource / 合并 SourceBuffer / 取片泵 / seek 重建 / 缓冲淘汰 / EoS 生命周期；只调用 Policy 与 Transport，不内置决策规则。
 

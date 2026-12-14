@@ -60,9 +60,9 @@ type StreamOption struct {
 	// VFFURL 是 ffmpeg 库路线（vff）代理地址：库内解密 + 库内 remux 成 fMP4 流，
 	// 与 vmp4 并行可切换；原生 <video>.src 直喂。
 	VFFURL string `json:"vff_url,omitempty"`
-	// VffMseURL 是 vffmse 路线基础地址：后端 libavformat demux，按需按秒 seek 读出
+	// VffMseURL 是 vffmse 路线基础地址：后端 libavformat demux，按需 seek 读出
 	// fMP4 分片，前端 MSE appendBuffer；与 vmp4/vff 同级并行可切换。两入口挂在此
-	// token 下：<VffMseURL>/init、<VffMseURL>/play?seek_dts=<秒>。
+	// token 下：<VffMseURL>/init、<VffMseURL>/play（seek_tick 刻度锚点 / seek_pts 秒）。
 	VffMseURL string `json:"vffmse_url,omitempty"`
 }
 

@@ -81,19 +81,29 @@ func (s *Service) ServeVffMseInit(w http.ResponseWriter, r *http.Request, token 
 	s.vffmse.ServeInit(w, r, toVffMseSource(entry))
 }
 
-// ServeVffMsePlay vffmse 按需播放入口。全链路统一解码轴 DTS：query seek_dts 为目标关键帧
-// DTS 秒（续片锚点来自上一片边界帧；进度条重建入口由前端把 currentTime 作为目标秒传入，
-// 后端现场库 seek 落点）。只保留 seek_dts 一条解码轴参数，不再设第二轴。
+// ServeVffMsePlay vffmse 按需播放入口。喂库契约为呈现轴 PTS（对齐 mpv demux_seek_lavf
+// 喂 PTS + BACKWARD）：
+//   - seek_tick 为上一片边界关键帧 PTS 的原始流刻度整数（续片锚点，无损回传，直接喂库，
+//     不经秒浮点往返——往返会压低关键帧刻度致 BACKWARD 错退上一 GOP）；
+//   - seek_pts 为目标呈现秒（进度条 currentTime 口径，起播/拖拽），后端按流 timebase 换算刻度。
+//
+// 分片起点回传走解码轴 DTS，仅用于 MSE timestampOffset 对齐，不作为 seek 入参。
 func (s *Service) ServeVffMsePlay(w http.ResponseWriter, r *http.Request, token string) {
 	entry := s.lookupVffMseEntry(w, r, token)
 	if entry == nil {
 		return
 	}
-	seekDts := -1.0
-	if raw := r.URL.Query().Get("seek_dts"); raw != "" {
+	seekPts := -1.0
+	if raw := r.URL.Query().Get("seek_pts"); raw != "" {
 		if v, err := strconv.ParseFloat(raw, 64); err == nil && v >= 0 {
-			seekDts = v
+			seekPts = v
 		}
 	}
-	s.vffmse.ServePlay(w, r, toVffMseSource(entry), seekDts)
+	seekTick := int64(-1)
+	if raw := r.URL.Query().Get("seek_tick"); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v >= 0 {
+			seekTick = v
+		}
+	}
+	s.vffmse.ServePlay(w, r, toVffMseSource(entry), seekPts, seekTick)
 }

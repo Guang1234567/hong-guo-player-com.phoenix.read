@@ -1,8 +1,9 @@
 // Transport 层：只负责按 URL 取字节，不含选片 / 淘汰 / 重试等决策。
 //
-// 两通路对齐后端 vffmse（形态乙，按需按秒 seek，不预切段）：
-//   {base}/init              fMP4 初始化段（ftyp+moov）
-//   {base}/play?seek_dts=s  从解码轴目标秒起读出的一片 moof+mdat
+// 两通路对齐后端 vffmse（形态乙，按需 seek，不预切段）：
+//   {base}/init                           fMP4 初始化段（ftyp+moov）
+//   {base}/play?seek_tick=<刻度>           续片锚点：上一片边界关键帧 PTS 原始刻度，无损喂库
+//   {base}/play?seek_pts=<秒>              起播/拖拽：呈现轴 PTS 目标秒，后端换算刻度
 //
 // 裸 TCP 基址拼址复用 client.toMediaUrl；外部 AbortSignal（seek / 销毁）透传，
 // 本地超时抛带名字的错误，交给 Policy / Engine 的重试链区分对待。
@@ -62,31 +63,45 @@ export class VffMseTransport {
     return new Uint8Array(await resp.arrayBuffer())
   }
 
-  /** 从解码轴目标秒起取一片 moof+mdat；seekDts 为目标关键帧 DTS 秒（全链路 DTS）。 */
-  async fetchPlay(seekDts: number): Promise<VffMsePlayResult> {
-    const sec = Number.isFinite(seekDts) && seekDts > 0 ? seekDts : 0
+  /**
+   * 取一片 moof+mdat。target.tick 为上一片 boundary 关键帧 PTS 原始刻度（≥0 时无损回传
+   * seek_tick 喂库）；否则用 target.ptsSec 呈现秒（起播/拖拽），后端换算刻度。
+   */
+  async fetchPlay(target: { ptsSec: number; tick: number }): Promise<VffMsePlayResult> {
+    const tick = Number.isFinite(target.tick) && target.tick >= 0 ? Math.floor(target.tick) : -1
+    const sec = Number.isFinite(target.ptsSec) && target.ptsSec > 0 ? target.ptsSec : 0
+    const query = tick >= 0 ? `seek_tick=${tick}` : `seek_pts=${encodeURIComponent(sec)}`
     const resp = await fetchWithTimeout(
-      `${this.base}/play?seek_dts=${encodeURIComponent(sec)}`,
+      `${this.base}/play?${query}`,
       this.signal,
       PLAY_TIMEOUT_MS,
     )
     if (!resp.ok) throw new Error(`vffmse play @${sec.toFixed(2)}s HTTP ${resp.status}`)
     const bytes = new Uint8Array(await resp.arrayBuffer())
-    // 本片起点 DTS 解码轴秒（后端 X-Seg-Start-Dts-Sec）：喂 timestampOffset 对齐；
+    // 本片起点 DTS 解码轴秒（后端 X-Seg-Start-Dts-Sec）：喂 timestampOffset 对齐 tfdt 基准；
     // 缺失/非法记 -1。
-    let segStartSec = -1
+    let segStartDtsSec = -1
     const rawStart = resp.headers.get('X-Seg-Start-Dts-Sec')
     if (rawStart !== null) {
       const v = Number.parseFloat(rawStart)
-      if (Number.isFinite(v) && v >= 0) segStartSec = v
+      if (Number.isFinite(v) && v >= 0) segStartDtsSec = v
     }
-    // 下一关键帧 DTS 解码轴秒（后端 X-Next-Key-Sec）；下一片 seek_dts 锚点；缺失记 -1。
-    let nextKeySec = -1
-    const raw = resp.headers.get('X-Next-Key-Sec')
+    // 下一关键帧 PTS 呈现轴秒（后端 X-Next-Key-Pts-Sec）：仅水位/currentTime 同轴比较；
+    // 缺失记 -1。
+    let nextKeyPtsSec = -1
+    const raw = resp.headers.get('X-Next-Key-Pts-Sec')
     if (raw !== null) {
       const v = Number.parseFloat(raw)
-      if (Number.isFinite(v) && v >= 0) nextKeySec = v
+      if (Number.isFinite(v) && v >= 0) nextKeyPtsSec = v
     }
-    return { bytes, segStartSec, nextKeySec }
+    // 同一关键帧 PTS 原始刻度（后端 X-Next-Key-Pts-Tick）：下一片无损 seek_tick 喂库；
+    // 缺失/非法记 -1。
+    let nextKeyPtsTick = -1
+    const rawTick = resp.headers.get('X-Next-Key-Pts-Tick')
+    if (rawTick !== null) {
+      const v = Number.parseInt(rawTick, 10)
+      if (Number.isFinite(v) && v >= 0) nextKeyPtsTick = v
+    }
+    return { bytes, segStartDtsSec, nextKeyPtsSec, nextKeyPtsTick }
   }
 }

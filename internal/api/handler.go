@@ -170,6 +170,9 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/vffmse/{token}/global_play", s.handleVffMseSingleGlobalPlay)
 	mux.HandleFunc("GET /api/vffmse/{token}/dual_global_init", s.handleVffMseDualGlobalInit)
 	mux.HandleFunc("GET /api/vffmse/{token}/dual_global_play", s.handleVffMseDualGlobalPlay)
+	// 纯 Golang 双 SB 全局轴通路：静态表定位 + 按需 Range 回源解密 + 纯 Go 组 fMP4，不依赖 ffmpeg。
+	mux.HandleFunc("GET /api/vffmse/{token}/dual_global_go_init", s.handleVffMseDualGlobalGoInit)
+	mux.HandleFunc("GET /api/vffmse/{token}/dual_global_go_play", s.handleVffMseDualGlobalGoPlay)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -823,6 +826,14 @@ func (s *Server) handleVffMseDualGlobalInit(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handleVffMseDualGlobalPlay(w http.ResponseWriter, r *http.Request) {
 	s.media.ServeVffMseDualGlobalPlay(w, r, r.PathValue("token"))
+}
+
+func (s *Server) handleVffMseDualGlobalGoInit(w http.ResponseWriter, r *http.Request) {
+	s.media.ServeVffMseDualGlobalGoInit(w, r, r.PathValue("token"))
+}
+
+func (s *Server) handleVffMseDualGlobalGoPlay(w http.ResponseWriter, r *http.Request) {
+	s.media.ServeVffMseDualGlobalGoPlay(w, r, r.PathValue("token"))
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {

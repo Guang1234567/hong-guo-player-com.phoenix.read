@@ -25,6 +25,7 @@ import (
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vff"
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vffmse"
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vffmse/dual_buf_global"
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vffmse/dual_buf_global_go"
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vffmse/dual_buf_offset"
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vffmse/single_buf_global"
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vffmse/single_buf_offset"
@@ -153,6 +154,9 @@ type Service struct {
 	// vffmse 全局连续轴子包：复用父包封装内核/喂片/seek 契约，分片 tfdt 回写整集绝对位置。
 	vffSingleGlobal *single_buf_global.Manager
 	vffDualGlobal   *dual_buf_global.Manager
+	// vffDualGlobalGo 双 SB 全局轴纯 Golang 通路：静态表定位 + 按需 Range 回源解密 + 纯 Go
+	// 组 fMP4，不依赖 ffmpeg 库/进程；与 vffDualGlobal 出口契约一致、并行可切换。
+	vffDualGlobalGo *dual_buf_global_go.Manager
 	// vffmse 旧通路（片内归零 + 前端 offset 拼轴）子包：同样复用父包封装内核/喂片/seek 契约。
 	vffSingleOffset *single_buf_offset.Manager
 	vffDualOffset   *dual_buf_offset.Manager
@@ -233,6 +237,7 @@ func NewService(cfg Config) (*Service, error) {
 	s.vffmse = vffmse.NewManager(s, vffDllDir(ffmpegPath))
 	s.vffSingleGlobal = single_buf_global.NewManager(s.vffmse)
 	s.vffDualGlobal = dual_buf_global.NewManager(s.vffmse)
+	s.vffDualGlobalGo = dual_buf_global_go.NewManager(dggBackend{svc: s})
 	s.vffSingleOffset = single_buf_offset.NewManager(s.vffmse)
 	s.vffDualOffset = dual_buf_offset.NewManager(s.vffmse)
 

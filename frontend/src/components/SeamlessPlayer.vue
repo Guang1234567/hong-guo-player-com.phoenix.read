@@ -330,7 +330,8 @@ async function loadIntoSlot(
     prefsStore.playbackMode === 'vffmse' ||
     prefsStore.playbackMode === 'vffmse-dual' ||
     prefsStore.playbackMode === 'vffmse-global' ||
-    prefsStore.playbackMode === 'vffmse-dual-global'
+    prefsStore.playbackMode === 'vffmse-dual-global' ||
+    prefsStore.playbackMode === 'vffmse-dual-global-go'
   const remux = pickRemuxRoute(stream, prefsStore.remuxRoute)
   if (!forceMode && !preferVffMse && remux && !stream.audio_url) {
     const resume = startSec > 2 ? startSec : 0

@@ -8,6 +8,7 @@ export type PlaybackMode =
   | 'vffmse-dual'
   | 'vffmse-global'
   | 'vffmse-dual-global'
+  | 'vffmse-dual-global-go'
 
 export interface PlayerPrefs {
   volume: number
@@ -58,7 +59,8 @@ function loadPrefs(): PlayerPrefs {
         parsed.playbackMode === 'vffmse' ||
         parsed.playbackMode === 'vffmse-dual' ||
         parsed.playbackMode === 'vffmse-global' ||
-        parsed.playbackMode === 'vffmse-dual-global'
+        parsed.playbackMode === 'vffmse-dual-global' ||
+        parsed.playbackMode === 'vffmse-dual-global-go'
           ? parsed.playbackMode
           : 'proxy',
       remuxRoute: parsed.remuxRoute === 'vff' ? 'vff' : 'vmp4',

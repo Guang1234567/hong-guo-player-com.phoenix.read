@@ -9,10 +9,10 @@
 // 共享上下文（事件桥 / 音量 / 倍速 / 快照续播 / appendBytes 等待 updateend）复用
 // playerSession 的 createSessionContext，Engine 只补私有编排。
 
-import type { SessionContext } from '../../playerSession'
+import type { SessionContext, PlayerMode } from '../../playerSession'
 import { waitUpdateEnd } from '../../playerSession'
 import { MseSessionUnsupportedError } from '../../playerSource'
-import { VffMseDualGlobalTransport } from './transport'
+import { VffMseDualGlobalTransport, type VffMseDualGlobalPaths } from './transport'
 import { MpvDemuxPolicy } from '../mpvPolicy'
 import type { DemuxPolicy } from '../policy'
 
@@ -50,11 +50,17 @@ function pickAudioMime(msCtor: typeof MediaSource): string {
 
 export interface VffMseDualGlobalEngineDeps {
   policy?: DemuxPolicy
+  /** 后端出口路由段覆盖；缺省走 ffmpeg 双 SB 全局轴路径，纯 Go 通路传自身路径。 */
+  transportPaths?: VffMseDualGlobalPaths
+  /** 会话模式标识覆盖；缺省为 vffmse-dual-global，纯 Go 通路传自身模式以参与热切换去重。 */
+  mode?: PlayerMode
 }
 
 /** 创建双 SB 全局轴引擎适配器；policy 缺省用 MpvDemuxPolicy。 */
 export function createVffMseDualGlobalEngine(ctx: SessionContext, deps: VffMseDualGlobalEngineDeps = {}) {
   const policy = deps.policy ?? new MpvDemuxPolicy()
+  const transportPaths = deps.transportPaths
+  const engineMode: PlayerMode = deps.mode ?? 'vffmse-dual-global'
 
   const state = {
     mediaSource: null as MediaSource | null,
@@ -242,7 +248,7 @@ export function createVffMseDualGlobalEngine(ctx: SessionContext, deps: VffMseDu
 
   function ensureTransport(): VffMseDualGlobalTransport {
     if (!state.transport || state.transportDirty) {
-      state.transport = new VffMseDualGlobalTransport(ctx.stream.vffmse_url ?? '', ctx.signal)
+      state.transport = new VffMseDualGlobalTransport(ctx.stream.vffmse_url ?? '', ctx.signal, transportPaths)
       state.transportDirty = false
     }
     return state.transport
@@ -494,7 +500,7 @@ export function createVffMseDualGlobalEngine(ctx: SessionContext, deps: VffMseDu
   // --- 生命周期 ------------------------------------------------------------
 
   async function start(startSeconds = 0): Promise<void> {
-    const transport = new VffMseDualGlobalTransport(ctx.stream.vffmse_url ?? '', ctx.signal)
+    const transport = new VffMseDualGlobalTransport(ctx.stream.vffmse_url ?? '', ctx.signal, transportPaths)
     state.transport = transport
 
     const ms = new MediaSource()
@@ -599,7 +605,7 @@ export function createVffMseDualGlobalEngine(ctx: SessionContext, deps: VffMseDu
   const onWaitBound = () => schedulePump()
 
   return {
-    mode: 'vffmse-dual-global' as const,
+    mode: engineMode,
     isBlobMode: false,
     start,
     seekTo: requestSeek,

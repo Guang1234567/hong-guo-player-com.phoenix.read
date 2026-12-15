@@ -63,20 +63,31 @@ function readSecHeader(resp: Response, name: string): number {
   return Number.isFinite(v) && v >= 0 ? v : -1
 }
 
+/** 路由段覆盖：缺省走 ffmpeg 双 SB 全局轴出口；纯 Go 通路传入自身 init/play 路径。 */
+export interface VffMseDualGlobalPaths {
+  init: string
+  play: string
+}
+
+const DEFAULT_PATHS: VffMseDualGlobalPaths = { init: 'dual_global_init', play: 'dual_global_play' }
+
 /** 传输层实例：绑定一条流的 base URL 与中止信号。 */
 export class VffMseDualGlobalTransport {
   private readonly base: string
+  private readonly paths: VffMseDualGlobalPaths
 
   constructor(
     baseURL: string,
     private readonly signal: AbortSignal,
+    paths?: Partial<VffMseDualGlobalPaths>,
   ) {
     this.base = toMediaUrl(baseURL)
+    this.paths = { ...DEFAULT_PATHS, ...(paths ?? {}) }
   }
 
   /** 取双轨 init 段（[videoInit][audioInit]）。 */
   async fetchDualInit(): Promise<VffMseDualGlobalInitResult> {
-    const resp = await fetchWithTimeout(`${this.base}/dual_global_init`, this.signal, INIT_TIMEOUT_MS)
+    const resp = await fetchWithTimeout(`${this.base}/${this.paths.init}`, this.signal, INIT_TIMEOUT_MS)
     if (!resp.ok) throw new Error(`vffmse-dg init HTTP ${resp.status}`)
     const body = new Uint8Array(await resp.arrayBuffer())
     const vBytes = readBytesHeader(resp, 'X-Video-Bytes')
@@ -96,7 +107,7 @@ export class VffMseDualGlobalTransport {
     const sec = Number.isFinite(target.ptsSec) && target.ptsSec > 0 ? target.ptsSec : 0
     const query = tick >= 0 ? `seek_tick=${tick}` : `seek_pts=${encodeURIComponent(sec)}`
     const resp = await fetchWithTimeout(
-      `${this.base}/dual_global_play?${query}`,
+      `${this.base}/${this.paths.play}?${query}`,
       this.signal,
       PLAY_TIMEOUT_MS,
     )

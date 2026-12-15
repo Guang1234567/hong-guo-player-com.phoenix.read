@@ -171,12 +171,14 @@ const canSwitchRemux = computed(
 // vffmse 分段 MSE 路线（后端 libavformat demux + mpv 决策层）：独立第三条平级路线。
 const canVffMse = computed(() => !!activeStream.value?.vffmse_url)
 // vffmse 系四条 MSE 通路：单 sb / 双 sb / 单 sb 全局轴 / 双 sb 全局轴。
-const VFFMSE_MODES: PlaybackMode[] = ['vffmse', 'vffmse-dual', 'vffmse-global', 'vffmse-dual-global']
+const VFFMSE_MODES: PlaybackMode[] = ['vffmse', 'vffmse-dual', 'vffmse-global', 'vffmse-dual-global', 'vffmse-dual-global-go']
 const isVffMseMode = (m: PlaybackMode): boolean => VFFMSE_MODES.includes(m)
+/** 统一下拉取值：MSE/代理引擎模式（PlaybackMode）或后端直喂路线（RemuxRoute）。 */
+type RouteChoice = PlaybackMode | RemuxRoute
 // 任意一条可切换路线具备时显示统一路线下拉。
 const canSwitchRoute = computed(() => canSwitchRemux.value || canVffMse.value)
 // 统一下拉当前值：选中 vffmse 系 MSE 模式时取对应模式，否则取直喂 remux 偏好。
-const activeRoute = computed(() =>
+const activeRoute = computed<RouteChoice>(() =>
   isVffMseMode(prefsStore.playbackMode) && canVffMse.value
     ? prefsStore.playbackMode
     : prefsStore.remuxRoute,
@@ -198,7 +200,7 @@ function switchToMse(route: PlaybackMode) {
 }
 
 // 统一路线切换：vff/vmp4 走直喂重载链路，vffmse 系四条通路走 MSE 引擎热切换。
-function switchRoute(route: string) {
+function switchRoute(route: RouteChoice) {
   if (isVffMseMode(route as PlaybackMode)) {
     switchToMse(route as PlaybackMode)
     return
@@ -678,14 +680,15 @@ onBeforeUnmount(() => {
                 aria-label="解码路线"
                 :value="activeRoute"
                 title="vff：ffmpeg 库内解密重封装直喂；vmp4：纯 Go 按需解密直喂；MSE 单 SB：单 SourceBuffer 混装；MSE 双 SB：视/音双 SourceBuffer 分轨；全局轴：分片 tfdt 自带整集绝对位置，前端 offset 置 0"
-                @change="switchRoute(($event.target as HTMLSelectElement).value)"
+                @change="switchRoute(($event.target as HTMLSelectElement).value as RouteChoice)"
               >
-                <option v-if="activeStream?.vff_url" value="vff">后端・流式解密・ffmpeg</option>
                 <option v-if="activeStream?.vmp4_url" value="vmp4">后端・流式解密・pure-golang</option>
-                <option v-if="activeStream?.vffmse_url" value="vffmse">前端・MSE・单 SB + 后端・流式解密・ffmpeg</option>
+                <option v-if="activeStream?.vff_url" value="vff">后端・流式解密・ffmpeg</option>
+                <option v-if="activeStream?.vffmse_url" value="vffmse-dual-global-go">前端・MSE・双 SB・全局轴 + 后端・流式解密・pure-golang</option>
+                <option v-if="activeStream?.vffmse_url" value="vffmse-dual-global">前端・MSE・双 SB・全局轴 + 后端・流式解密・ffmpeg</option>
                 <option v-if="activeStream?.vffmse_url" value="vffmse-dual">前端・MSE・双 SB + 后端・流式解密・ffmpeg</option>
                 <option v-if="activeStream?.vffmse_url" value="vffmse-global">前端・MSE・单 SB・全局轴 + 后端・流式解密・ffmpeg</option>
-                <option v-if="activeStream?.vffmse_url" value="vffmse-dual-global">前端・MSE・双 SB・全局轴 + 后端・流式解密・ffmpeg</option>
+                <option v-if="activeStream?.vffmse_url" value="vffmse">前端・MSE・单 SB + 后端・流式解密・ffmpeg</option>
               </select>
             </div>
           </div>

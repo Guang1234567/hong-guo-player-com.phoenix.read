@@ -16,6 +16,7 @@ import { createVffMseOffsetPlayer } from './vffmse/single_buf_offset/player'
 import { createVffMseDualOffsetPlayer } from './vffmse/dual_buf_offset/player'
 import { createVffMseGlobalPlayer } from './vffmse/single_buf_global/player'
 import { createVffMseDualGlobalPlayer } from './vffmse/dual_buf_global/player'
+import { createVffMseDualGlobalGoPlayer } from './vffmse/dual_buf_global_go/player'
 import type { BasePlayerSession, PlayerMode } from './playerSession'
 
 /**
@@ -31,7 +32,7 @@ function resolveMode(stream: StreamOption): PlayerMode | null {
 
   // 用户选中 vffmse 系四条 MSE 通路（单 sb / 双 sb / 两个全局轴变体）：条件具备则沿用，
   // 不具备就地返回 null，不向后回落。四条通路资格一致（同 vffmse_url）。
-  const vffMseModes: PlayerMode[] = ['vffmse', 'vffmse-dual', 'vffmse-global', 'vffmse-dual-global']
+  const vffMseModes: PlayerMode[] = ['vffmse', 'vffmse-dual', 'vffmse-global', 'vffmse-dual-global', 'vffmse-dual-global-go']
   if (vffMseModes.includes(prefsStore.playbackMode as PlayerMode)) {
     return canAttemptVffMse(stream) ? (prefsStore.playbackMode as PlayerMode) : null
   }
@@ -67,6 +68,9 @@ export function createPlayer(
   }
   if (mode === 'vffmse-dual-global' && canAttemptVffMse(stream)) {
     return createVffMseDualGlobalPlayer(video, stream)
+  }
+  if (mode === 'vffmse-dual-global-go' && canAttemptVffMse(stream)) {
+    return createVffMseDualGlobalGoPlayer(video, stream)
   }
   if (mode === 'direct' && canAttemptDirect(stream)) {
     return createDirectPlayer(video, stream)

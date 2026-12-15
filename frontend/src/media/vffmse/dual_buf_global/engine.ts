@@ -13,8 +13,42 @@ import type { SessionContext, PlayerMode } from '../../playerSession'
 import { waitUpdateEnd } from '../../playerSession'
 import { MseSessionUnsupportedError } from '../../playerSource'
 import { VffMseDualGlobalTransport, type VffMseDualGlobalPaths } from './transport'
+import type {
+  VffMseDualGlobalInitResult,
+  VffMseDualGlobalPlayResult,
+} from './types'
 import { MpvDemuxPolicy } from '../mpvPolicy'
 import type { DemuxPolicy } from '../policy'
+
+/**
+ * 取件源端口：双 SB 全局轴编排只依赖本接口，不关心片是后端 HTTP 出口还是浏览器本地
+ * TS 组片。两条实现同构返回双轨 init / 双轨 fMP4 + 下一关键帧锚点。
+ */
+export interface DualGlobalSource {
+  fetchInit(): Promise<VffMseDualGlobalInitResult>
+  fetchPlay(target: { ptsSec: number; tick: number }): Promise<VffMseDualGlobalPlayResult>
+  /** seek / 交接后标记源失效（可选）；本地源据此复位在途状态。 */
+  markDirty?(): void
+  /** seek / 交接重建后刷新中止信号（可选）；注入式单例源持构造期旧 signal，需随当期 controller 更新。 */
+  setSignal?(signal: AbortSignal): void
+}
+
+/** HTTP 后端出口适配器：把 VffMseDualGlobalTransport 包成 DualGlobalSource 端口。 */
+class HttpDualGlobalSource implements DualGlobalSource {
+  private readonly inner: VffMseDualGlobalTransport
+
+  constructor(baseURL: string, signal: AbortSignal, paths?: VffMseDualGlobalPaths) {
+    this.inner = new VffMseDualGlobalTransport(baseURL, signal, paths)
+  }
+
+  fetchInit(): Promise<VffMseDualGlobalInitResult> {
+    return this.inner.fetchDualInit()
+  }
+
+  fetchPlay(target: { ptsSec: number; tick: number }): Promise<VffMseDualGlobalPlayResult> {
+    return this.inner.fetchDualPlay(target)
+  }
+}
 
 /** 视频轨 mime：HEVC / H.264 兜底。 */
 function pickVideoMime(msCtor: typeof MediaSource, codec: string): string {
@@ -52,14 +86,17 @@ export interface VffMseDualGlobalEngineDeps {
   policy?: DemuxPolicy
   /** 后端出口路由段覆盖；缺省走 ffmpeg 双 SB 全局轴路径，纯 Go 通路传自身路径。 */
   transportPaths?: VffMseDualGlobalPaths
-  /** 会话模式标识覆盖；缺省为 vffmse-dual-global，纯 Go 通路传自身模式以参与热切换去重。 */
+  /** 会话模式标识覆盖；缺省为 vffmse-dual-global，纯 Go / 纯 TS 通路传自身模式以参与热切换去重。 */
   mode?: PlayerMode
+  /** 注入现成取件源（纯 TS 本地组片通路）；缺省按 transportPaths 构造 HTTP 后端出口适配器。 */
+  source?: DualGlobalSource
 }
 
 /** 创建双 SB 全局轴引擎适配器；policy 缺省用 MpvDemuxPolicy。 */
 export function createVffMseDualGlobalEngine(ctx: SessionContext, deps: VffMseDualGlobalEngineDeps = {}) {
   const policy = deps.policy ?? new MpvDemuxPolicy()
   const transportPaths = deps.transportPaths
+  const injectedSource = deps.source
   const engineMode: PlayerMode = deps.mode ?? 'vffmse-dual-global'
 
   const state = {
@@ -67,7 +104,7 @@ export function createVffMseDualGlobalEngine(ctx: SessionContext, deps: VffMseDu
     objectUrl: '',
     videoSb: null as SourceBuffer | null,
     audioSb: null as SourceBuffer | null,
-    transport: null as VffMseDualGlobalTransport | null,
+    transport: null as DualGlobalSource | null,
     transportDirty: false,
     inFlight: false,
     pendingSeekSec: 0,
@@ -246,9 +283,15 @@ export function createVffMseDualGlobalEngine(ctx: SessionContext, deps: VffMseDu
 
   // --- 取片 / 追加 ----------------------------------------------------------
 
-  function ensureTransport(): VffMseDualGlobalTransport {
+  function ensureTransport(): DualGlobalSource {
     if (!state.transport || state.transportDirty) {
-      state.transport = new VffMseDualGlobalTransport(ctx.stream.vffmse_url ?? '', ctx.signal, transportPaths)
+      if (injectedSource) {
+        injectedSource.markDirty?.()
+        injectedSource.setSignal?.(ctx.signal)
+        state.transport = injectedSource
+      } else {
+        state.transport = new HttpDualGlobalSource(ctx.stream.vffmse_url ?? '', ctx.signal, transportPaths)
+      }
       state.transportDirty = false
     }
     return state.transport
@@ -258,7 +301,7 @@ export function createVffMseDualGlobalEngine(ctx: SessionContext, deps: VffMseDu
     if (state.inFlight || !state.videoSb) return
     state.inFlight = true
     try {
-      const result = await ensureTransport().fetchDualPlay({ ptsSec: targetSec, tick })
+      const result = await ensureTransport().fetchPlay({ ptsSec: targetSec, tick })
       if (ctx.destroyed || token !== state.seekToken) return
       // 不做前置 GOP 去重：相邻分片的边界关键帧按后端 cut-here 归属下一片，贴边帧交给
       // MSE / 解码器自然对齐；Engine 只追加，不按时间轴判重、不跨缺口修补（对齐 mpv
@@ -500,7 +543,7 @@ export function createVffMseDualGlobalEngine(ctx: SessionContext, deps: VffMseDu
   // --- 生命周期 ------------------------------------------------------------
 
   async function start(startSeconds = 0): Promise<void> {
-    const transport = new VffMseDualGlobalTransport(ctx.stream.vffmse_url ?? '', ctx.signal, transportPaths)
+    const transport = ensureTransport()
     state.transport = transport
 
     const ms = new MediaSource()
@@ -520,7 +563,7 @@ export function createVffMseDualGlobalEngine(ctx: SessionContext, deps: VffMseDu
     })
 
     // 双轨 init：先拉双块。
-    const init = await transport.fetchDualInit()
+    const init = await transport.fetchInit()
     if (ctx.destroyed) return
 
     // 先把两条 SB 都建齐，再统一追加 init。WebView2 的 MSE 实现里，任意一条 SB 一旦

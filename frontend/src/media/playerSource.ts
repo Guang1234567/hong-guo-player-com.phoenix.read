@@ -70,6 +70,7 @@ export type PlayerMode =
   | 'vffmse-global'
   | 'vffmse-dual-global'
   | 'vffmse-dual-global-go'
+  | 'vffmse-dual-global-ts'
 
 /** 分片时间范围（用于 seek 定位）。 */
 export interface PlayerSegmentRange {

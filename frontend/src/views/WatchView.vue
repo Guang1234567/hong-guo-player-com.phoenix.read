@@ -21,6 +21,7 @@ import { prefsStore, type PlaybackMode } from '@/stores/prefs'
 import { runtimeStore } from '@/stores/runtime'
 import SeamlessPlayer from '@/components/SeamlessPlayer.vue'
 import type { PlayerMode } from '@/media/playerSession'
+import { canAttemptDualGlobalTs } from '@/media/vffmse/dual_buf_global_ts/player'
 import DramaCard from '@/components/DramaCard.vue'
 import {
   Bookmark,
@@ -170,18 +171,27 @@ const canSwitchRemux = computed(
 )
 // vffmse 分段 MSE 路线（后端 libavformat demux + mpv 决策层）：独立第三条平级路线。
 const canVffMse = computed(() => !!activeStream.value?.vffmse_url)
-// vffmse 系四条 MSE 通路：单 sb / 双 sb / 单 sb 全局轴 / 双 sb 全局轴。
-const VFFMSE_MODES: PlaybackMode[] = ['vffmse', 'vffmse-dual', 'vffmse-global', 'vffmse-dual-global', 'vffmse-dual-global-go']
+// 纯 TS 本地组片双 SB 全局轴：资格基于直连上游 URL，不依赖 vffmse_url 后端会话。
+const canVffMseTs = computed(() => canAttemptDualGlobalTs(activeStream.value as StreamOption | null))
+// vffmse 系 MSE 通路：单 sb / 双 sb / 单 sb 全局轴 / 双 sb 全局轴（ffmpeg / pure-go / pure-ts）。
+const VFFMSE_MODES: PlaybackMode[] = ['vffmse', 'vffmse-dual', 'vffmse-global', 'vffmse-dual-global', 'vffmse-dual-global-go', 'vffmse-dual-global-ts']
 const isVffMseMode = (m: string): boolean => VFFMSE_MODES.includes(m as PlaybackMode)
 /** 统一下拉取值：MSE/代理引擎模式（PlaybackMode）或后端直喂路线（RemuxRoute）。 */
 type RouteChoice = PlaybackMode
 // 任意一条可切换路线具备时显示统一路线下拉。
-const canSwitchRoute = computed(() => canSwitchRemux.value || canVffMse.value)
-// 统一下拉当前值：选中 vffmse 系 MSE 模式时取对应模式，否则取直喂 remux 偏好。
-const activeRoute = computed<RouteChoice>(() =>
-  isVffMseMode(prefsStore.playbackMode) && canVffMse.value
-    ? prefsStore.playbackMode
-    : prefsStore.remuxRoute,
+const canSwitchRoute = computed(() => canSwitchRemux.value || canVffMse.value || canVffMseTs.value)
+// 统一下拉当前值：选中 vffmse 系 MSE 模式且该模式资格具备时取对应模式，否则取直喂 remux 偏好。
+const activeRoute = computed<RouteChoice>(() => {
+  if (!isVffMseMode(prefsStore.playbackMode)) return prefsStore.remuxRoute
+  if (prefsStore.playbackMode === 'vffmse-dual-global-ts') {
+    return canVffMseTs.value ? prefsStore.playbackMode : prefsStore.remuxRoute
+  }
+  return canVffMse.value ? prefsStore.playbackMode : prefsStore.remuxRoute
+})
+
+/** 加密流解密位置标签：pure-TS 通路在浏览器内本地解密，其余路线由后端流式解密。 */
+const drmLabel = computed(() =>
+  activeRoute.value === 'vffmse-dual-global-ts' ? '前端本地解密' : '服务端流式解密',
 )
 
 // 切到 MSE 路线（vffmse 系四条通路）：走 MSE 引擎热切换（switchEngine），不重建直喂连接。
@@ -653,6 +663,7 @@ onBeforeUnmount(() => {
               >
                 <option v-if="activeStream?.vmp4_url" value="vmp4">后端・流式解密・pure-golang</option>
                 <option v-if="activeStream?.vff_url" value="vff">后端・流式解密・ffmpeg</option>
+                <option v-if="canVffMseTs" value="vffmse-dual-global-ts">前端・MSE・双 SB・全局轴 + 前端・本地解密・pure-TS</option>
                 <option v-if="activeStream?.vffmse_url" value="vffmse-dual-global-go">前端・MSE・双 SB・全局轴 + 后端・流式解密・pure-golang</option>
                 <option v-if="activeStream?.vffmse_url" value="vffmse-dual-global">前端・MSE・双 SB・全局轴 + 后端・流式解密・ffmpeg</option>
                 <option v-if="activeStream?.vffmse_url" value="vffmse-dual">前端・MSE・双 SB + 后端・流式解密・ffmpeg</option>
@@ -683,7 +694,7 @@ onBeforeUnmount(() => {
                   </span>
                   <span v-if="activeStream?.protected" class="meta-icon drm-note">
                     <Lock :size="12" />
-                    服务端流式解密
+                    {{ drmLabel }}
                   </span>
                 </div>
               </div>

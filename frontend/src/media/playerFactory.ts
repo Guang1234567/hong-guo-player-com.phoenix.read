@@ -1,5 +1,5 @@
 // 播放器工厂：按偏好解析 vffmse 系 MSE 引擎；vff/vmp4 直喂路线由 SeamlessPlayer 接管，
-// 不经本工厂。direct/proxy 旧 MSE 引擎实现保留为 forceMode 分支，偏好层已不再选中。
+// 不经本工厂。
 //
 // SeamlessPlayer 只依赖 BasePlayerSession 接口与本工厂，不直接引用各引擎实现；
 // 各引擎互斥，切换时由组件调用旧实例的 dispose() 释放资源。
@@ -19,8 +19,8 @@ import type { BasePlayerSession, PlayerMode } from './playerSession'
  * 判定当前流默认选用哪种引擎；返回 null 表示所选路线不可用（组件标错，不自动兜底）。
  *
  * 路线隔离约定：
- *  - 选中 vffmse 时只评估 vffmse，条件不满足直接返回 null，不自动回退 direct/proxy 旧 MSE
- *    或 remux 纯 Go（vmp4）；运行期失败由引擎重试到上限后抛 fatal，同样不跨路线降级。
+ *  - 选中 vffmse 时只评估 vffmse，条件不满足直接返回 null，不自动回退 remux 纯 Go（vmp4）；
+ *    运行期失败由引擎重试到上限后抛 fatal，同样不跨路线降级。
  *  - 切到别的路线只能由用户在下拉里显式选择，触发整集重载或引擎热切换。
  */
 function resolveMode(stream: StreamOption): PlayerMode | null {
@@ -34,16 +34,15 @@ function resolveMode(stream: StreamOption): PlayerMode | null {
     return canAttemptVffMse(stream) ? m : null
   }
 
-  // 非 vffmse 偏好（vff/vmp4 remux 直喂）交 SeamlessPlayer 的直喂链路；工厂不再回落旧 direct/proxy MSE。
+  // 非 vffmse 偏好（vff/vmp4 remux 直喂）交 SeamlessPlayer 的直喂链路。
   return null
 }
 
 /**
  * 创建对应引擎实例。返回 null 表示所选路线不具备条件；组件就地标错，
- * 不因 vffmse / direct / proxy 不可用而自动切到另一条路线。
+ * 不因 vffmse 不可用而自动切到另一条路线。
  *
- * @param forceMode 显式指定引擎（动态切换 vffmse 系时传入）；留空则按偏好解析。direct/proxy
- *        旧引擎分支保留但偏好层不再选中。
+ * @param forceMode 显式指定引擎（动态切换 vffmse 系时传入）；留空则按偏好解析。
  */
 export function createPlayer(
   video: HTMLVideoElement,

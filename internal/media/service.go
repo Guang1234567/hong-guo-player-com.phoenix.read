@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -56,9 +55,6 @@ type StreamOption struct {
 	KeyHex         string `json:"key_hex,omitempty"`
 	PlayURL        string `json:"play_url"`
 	DownloadURL    string `json:"download_url"`
-	// MSEURL 是专供前端 MediaSource 逐段 appendBuffer 的代理流地址；与
-	// PlayURL（原生 <video>.src 直喂）、DownloadURL（整集下载）相互独立。
-	MSEURL string `json:"mse_url,omitempty"`
 	// VMP4URL 是方案 B 虚拟可寻址 MP4 地址：后端按需回源解密样本，对外伪装成
 	// 完整明文渐进 MP4，原生 <video>.src 直喂即可解码并支持原生拖动进度条。
 	VMP4URL string `json:"vmp4_url,omitempty"`
@@ -540,7 +536,6 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID, se
 			KeyHex:         keyHex,
 			PlayURL:        "/api/stream/" + tok,
 			DownloadURL:    "/api/stream/" + tok + "?download=1",
-			MSEURL:         "/api/mse/" + tok,
 			VMP4URL:        vmp4URL,
 			VFFURL:         vffURL,
 			VffMseURL:      vffMseURL,
@@ -643,61 +638,6 @@ func (s *Service) ServeStream(w http.ResponseWriter, r *http.Request, token stri
 	// Stream immediately as fragmented MP4 (near-instant start even on rate-limited CDNs)
 	// while opportunistically teeing a complete un-interrupted playback (from start=0) to disk cache.
 	s.streamDecryptedLive(w, r, entry, finalPath, filename, download, startSec)
-}
-
-// ServeMSEStream 是专供前端 MediaSource（MSE）逐段 appendBuffer 的代理入口。
-// 它与 ServeStream 共用同一份 token 校验、缓存与 ffmpeg 直播转封装逻辑，但永远以
-// download=false 输出，不写 Content-Disposition，也不兼容整集下载；下载仍走
-// ServeStream 的 ?download=1，两条链路互不影响。
-func (s *Service) ServeMSEStream(w http.ResponseWriter, r *http.Request, token string) {
-	s.mu.RLock()
-	entry, ok := s.tokens[token]
-	s.mu.RUnlock()
-	if !ok || time.Now().After(entry.expiresAt) {
-		http.Error(w, "stream token expired or not found", http.StatusNotFound)
-		return
-	}
-
-	if isUnsupportedCodec(entry.codec) {
-		http.Error(w, "该清晰度为私有编码(bytevc2)，暂不支持播放，请切换其他清晰度", http.StatusNotImplemented)
-		return
-	}
-
-	needsFFmpeg := (entry.protected && entry.keyHex != "") || entry.audioURL != ""
-	if !needsFFmpeg {
-		s.proxyClearStream(w, r, entry, false, "")
-		return
-	}
-	if !s.FFmpegAvailable() {
-		http.Error(w, "ffmpeg is required on the server to play encrypted episodes", http.StatusServiceUnavailable)
-		return
-	}
-
-	filename := fmt.Sprintf("episode_%s_%s.mp4", entry.episodeID, entry.definition)
-	cacheKey := cacheFileKey(entry)
-	finalPath := filepath.Join(s.cacheDir, cacheKey+".mp4")
-	startSec := 0.0
-	if rawStart := strings.TrimSpace(r.URL.Query().Get("start")); rawStart != "" {
-		if v, err := strconv.ParseFloat(rawStart, 64); err == nil && v > 0 {
-			startSec = v
-		}
-	}
-	if startSec == 0 {
-		if info, err := os.Stat(finalPath); err == nil && info.Size() > 0 {
-			s.serveCachedFile(w, r, finalPath, filename, false)
-			return
-		}
-	}
-
-	if r.Method == http.MethodHead {
-		w.Header().Set("Content-Type", "video/mp4")
-		w.Header().Set("Accept-Ranges", "none")
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-
-	// 输出仍是分片 MP4（fMP4），供前端 MSE 逐段追加；缓存回填逻辑与直播代理一致。
-	s.streamDecryptedLive(w, r, entry, finalPath, filename, false, startSec)
 }
 
 func (s *Service) lookupEntry(token string) (*streamEntry, bool) {
@@ -830,82 +770,6 @@ func (s *Service) getParsed(entry *streamEntry) (*ParsedMp4, string, bool) {
 	return m, path, true
 }
 
-type fragMeta struct {
-	Index    int     `json:"index"`
-	StartSec float64 `json:"start_sec"`
-	EndSec   float64 `json:"end_sec"`
-	Size     int64   `json:"size"`
-}
-
-func segRange(t *ParsedTrack, seg GopSegment, audio bool) (int, int) {
-	if audio {
-		return seg.AudioStart, seg.AudioEnd
-	}
-	return seg.VideoStart, seg.VideoEnd
-}
-
-func roundSec(v float64) float64 { return float64(int(v*100+0.5)) / 100 }
-
-// segmentFragMeta 计算某轨在各 GOP 段的清单元数据。
-func segmentFragMeta(t *ParsedTrack, segs []GopSegment, audio bool) []fragMeta {
-	metas := make([]fragMeta, 0, len(segs))
-	for _, seg := range segs {
-		start, end := segRange(t, seg, audio)
-		var size int64
-		for i := start; i < end; i++ {
-			size += int64(t.Samples[i].Size)
-		}
-		metas = append(metas, fragMeta{
-			Index:    seg.Index,
-			StartSec: roundSec(seg.StartSec),
-			EndSec:   roundSec(seg.EndSec),
-			Size:     size,
-		})
-	}
-	return metas
-}
-
-// readSegmentPayloads 从明文文件一次读出某轨某段覆盖区间，按样本切出 payload。
-func readSegmentPayloads(f *os.File, t *ParsedTrack, seg GopSegment, audio bool) ([][]byte, []Mp4Sample, error) {
-	start, end := segRange(t, seg, audio)
-	if end <= start {
-		return nil, nil, nil
-	}
-	samples := t.Samples[start:end]
-	minOff := samples[0].Offset
-	maxOff := samples[0].Offset + uint64(samples[0].Size)
-	for _, smp := range samples[1:] {
-		if smp.Offset < minOff {
-			minOff = smp.Offset
-		}
-		if off := smp.Offset + uint64(smp.Size); off > maxOff {
-			maxOff = off
-		}
-	}
-	buf := make([]byte, maxOff-minOff)
-	if _, err := f.Seek(int64(minOff), io.SeekStart); err != nil {
-		return nil, nil, err
-	}
-	if _, err := io.ReadFull(f, buf); err != nil {
-		return nil, nil, err
-	}
-	payloads := make([][]byte, len(samples))
-	for i, smp := range samples {
-		off := smp.Offset - minOff
-		payloads[i] = buf[off : off+uint64(smp.Size)]
-	}
-	return payloads, samples, nil
-}
-
-// sliceSampleRange 按实际 Range 起始偏移从回源缓冲中切出单个样本；越界直接报错，避免静默截断出垃圾数据。
-func sliceSampleRange(raw []byte, baseStart, offset, size uint64) ([]byte, error) {
-	rel := offset - baseStart
-	if size == 0 || rel < 0 || rel+size > uint64(len(raw)) {
-		return nil, errors.New("sample out of range")
-	}
-	return raw[rel : rel+size], nil
-}
-
 // decryptorFor 按 keyHex 复用 CENC 解密器；keyHex 为空时返回 nil（不加密）。
 func (s *Service) decryptorFor(keyHex string) (*cencDecryptor, error) {
 	if keyHex == "" {
@@ -955,169 +819,6 @@ func (s *Service) loadParsedMoov(ctx context.Context, entry *streamEntry) (*Pars
 	}
 	s.moovParsed.Store(key, parsed)
 	return parsed, nil
-}
-
-func writeMSEJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-// ServeMSEManifest 返回 Go 解析样本表得到的视频 / 音频双轨 GOP 分片清单；
-// 明文缓存未就绪或解析失败时回退整条直播流（streaming:true）。
-func (s *Service) ServeMSEManifest(w http.ResponseWriter, r *http.Request, token string) {
-	entry, ok := s.lookupEntry(token)
-	if !ok || time.Now().After(entry.expiresAt) {
-		http.Error(w, "stream token expired or not found", http.StatusNotFound)
-		return
-	}
-	if isUnsupportedCodec(entry.codec) {
-		http.Error(w, "该清晰度为私有编码(bytevc2)，暂不支持播放", http.StatusNotImplemented)
-		return
-	}
-	// 独立音轨仍走旧 ffmpeg 直喂兜底，不进入按需解密 MSE 链路。
-	if entry.audioURL != "" {
-		writeMSEJSON(w, http.StatusOK, map[string]any{"streaming": true})
-		return
-	}
-
-	m, err := s.loadParsedMoov(r.Context(), entry)
-	if err != nil {
-		writeMSEJSON(w, http.StatusOK, map[string]any{"streaming": true})
-		return
-	}
-
-	resp := map[string]any{
-		"streaming":    false,
-		"duration_sec": roundSec(m.DurationSec),
-		"video":        map[string]any{"fragments": segmentFragMeta(m.VideoTrack, m.Segments, false)},
-		"audio":        nil,
-	}
-	if m.AudioTrack != nil {
-		resp["audio"] = map[string]any{"fragments": segmentFragMeta(m.AudioTrack, m.Segments, true)}
-	}
-	writeMSEJSON(w, http.StatusOK, resp)
-}
-
-// ServeMSEInit 返回指定轨道的 fMP4 初始化段（ftyp+moov），先于分片追加给对应 SourceBuffer。
-// 查询参数 track=video（默认）|audio。
-func (s *Service) ServeMSEInit(w http.ResponseWriter, r *http.Request, token string) {
-	entry, ok := s.lookupEntry(token)
-	if !ok || time.Now().After(entry.expiresAt) {
-		http.Error(w, "stream token expired or not found", http.StatusNotFound)
-		return
-	}
-	audio := r.URL.Query().Get("track") == "audio"
-
-	m, err := s.loadParsedMoov(r.Context(), entry)
-	if err != nil {
-		http.Error(w, "moov unavailable", http.StatusNotFound)
-		return
-	}
-	var t *ParsedTrack
-	if audio {
-		t = m.AudioTrack
-	} else {
-		t = m.VideoTrack
-	}
-	if t == nil {
-		http.Error(w, "track unavailable", http.StatusNotFound)
-		return
-	}
-	writeMSEBytes(w, t.BuildInitSegment())
-}
-
-// ServeMSEFrag 返回指定轨道第 index 个 moof+mdat 分片。查询参数 track=video（默认）|audio。
-func (s *Service) ServeMSEFrag(w http.ResponseWriter, r *http.Request, token string) {
-	entry, ok := s.lookupEntry(token)
-	if !ok || time.Now().After(entry.expiresAt) {
-		http.Error(w, "stream token expired or not found", http.StatusNotFound)
-		return
-	}
-	audio := r.URL.Query().Get("track") == "audio"
-	index, err := strconv.Atoi(r.PathValue("index"))
-	if err != nil {
-		http.Error(w, "invalid fragment index", http.StatusBadRequest)
-		return
-	}
-
-	m, err := s.loadParsedMoov(r.Context(), entry)
-	if err != nil {
-		http.Error(w, "moov unavailable", http.StatusNotFound)
-		return
-	}
-	var t *ParsedTrack
-	if audio {
-		t = m.AudioTrack
-	} else {
-		t = m.VideoTrack
-	}
-	if t == nil {
-		http.Error(w, "track unavailable", http.StatusNotFound)
-		return
-	}
-	if index < 0 || index >= len(m.Segments) {
-		http.Error(w, "fragment out of range", http.StatusNotFound)
-		return
-	}
-	seg := m.Segments[index]
-	start, end := segRange(t, seg, audio)
-	if end <= start {
-		http.Error(w, "empty segment", http.StatusNotFound)
-		return
-	}
-	samples := t.Samples[start:end]
-
-	// 按该轨样本区间回源取密文，分轨请求，不合并双轨区间。
-	var minOff, maxOff uint64
-	minOff = samples[0].Offset
-	for _, smp := range samples {
-		if smp.Offset < minOff {
-			minOff = smp.Offset
-		}
-		if off := smp.Offset + uint64(smp.Size); off > maxOff {
-			maxOff = off
-		}
-	}
-	raw, baseStart, err := s.fetchSourceRange(r.Context(), entry, int64(minOff), int64(maxOff-1))
-	if err != nil {
-		http.Error(w, "fetch segment failed", http.StatusBadGateway)
-		return
-	}
-
-	dec, err := s.decryptorFor(entry.keyHex)
-	if err != nil {
-		http.Error(w, "decryptor unavailable", http.StatusInternalServerError)
-		return
-	}
-
-	payloads := make([][]byte, len(samples))
-	for i, smp := range samples {
-		slice, err := sliceSampleRange(raw, uint64(baseStart), smp.Offset, uint64(smp.Size))
-		if err != nil {
-			http.Error(w, "sample out of range", http.StatusInternalServerError)
-			return
-		}
-		if t.Encrypted && dec != nil && len(smp.IV) > 0 {
-			plain, err := dec.decrypt(slice, smp.IV, smp.Subsamples)
-			if err != nil {
-				http.Error(w, "decrypt sample failed", http.StatusInternalServerError)
-				return
-			}
-			payloads[i] = plain
-		} else {
-			payloads[i] = slice
-		}
-	}
-	out := BuildMediaSegment(t.ID, uint32(index+1), samples, payloads)
-	writeMSEBytes(w, out)
-}
-
-func writeMSEBytes(w http.ResponseWriter, body []byte) {
-	w.Header().Set("Content-Type", "video/mp4")
-	w.Header().Set("Cache-Control", "private, max-age=1800")
-	w.Header().Set("Content-Length", strconv.FormatInt(int64(len(body)), 10))
-	_, _ = w.Write(body)
 }
 
 func (s *Service) serveCachedFile(w http.ResponseWriter, r *http.Request, filePath, filename string, download bool) {

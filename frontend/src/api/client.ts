@@ -252,8 +252,6 @@ export interface StreamOption {
   key_hex?: string
   play_url: string
   download_url: string
-  /** MSE 专用代理流：前端 fetch 后逐段 appendBuffer；无则回退原生标签直喂。 */
-  mse_url?: string
   /** 方案 B 虚拟可寻址 MP4：后端按需回源解密，原生 <video>.src 直喂，支持原生 Range 拖动。 */
   vmp4_url?: string
   /** vff（ffmpeg 库）路线：库内解密 + 库内 remux 成 fMP4，原生 <video>.src 直喂；与 vmp4 并行可切换。 */

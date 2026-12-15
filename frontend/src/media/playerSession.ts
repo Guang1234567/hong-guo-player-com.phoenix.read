@@ -1,21 +1,16 @@
 // 播放器统一抽象层（函数式）。
 //
-// directPlayer（浏览器本地 CENC 解密 + MSE）与 proxyMsePlayer（后端 ffmpeg 解密转封装 + MSE）
-// 都返回同一个 BasePlayerSession 接口对象；SeamlessPlayer 只依赖这个接口，不直接引用具体引擎。
+// 各 vffmse MSE 引擎都返回同一个 BasePlayerSession 接口对象；SeamlessPlayer 只依赖这个接口，
+// 不直接引用具体引擎。
 //
 // 分层：
 //  - createSessionContext：闭包工厂产出共享上下文（元素 / 流 / 发射器 / 中止控制器 / 事件桥 /
 //    播放控制 / MSE 工具）；引擎私有编排留在各自适配器。
 //  - EngineAdapter：引擎适配器接口，由各 source 工厂实现，接管 SB、分片泵、seek、回收等私有编排。
 //  - createPlayerSession：统一薄外壳工厂，把 BasePlayerSession 调用委托给上下文与适配器。
-//
-// 接口把一次播放拆成三个可区分的阶段方法：
-//  - loadManifest()：只读一次的元数据（moov 解析结果 / 服务端分片清单）；
-//  - appendInit()：SourceBuffer 初始化时只追加一次的初始化段（ftyp+moov / track init）；
-//  - fetchFragment(index)：可独立失败、独立重试、反复取的媒体分片。
 
 import type { StreamOption } from '@/api/client'
-import { EngineAdapter, PlayerFragment, PlayerManifest, PlayerMode } from './playerSource'
+import { EngineAdapter, PlayerMode } from './playerSource'
 
 export type { PlayerMode } from './playerSource'
 
@@ -57,17 +52,8 @@ export interface PlayerEvents {
 
 export interface BasePlayerSession {
   readonly mode: PlayerMode
-  /** 是否处于全量 Blob 原生播放模式（仅 direct 引擎可能为 true）。 */
+  /** 是否处于全量 Blob 原生播放模式。 */
   readonly isBlobMode: boolean
-
-  // --- 三阶段流水线 -------------------------------------------------------
-
-  /** 阶段一：只读一次，拉取 / 解析分片元数据。 */
-  //loadManifest(): Promise<PlayerManifest>
-  /** 阶段二：SB 初始化时追加一次初始化段。 */
-  //appendInit(): Promise<void>
-  /** 阶段三：取第 index 个分片；可独立失败、重试、反复取。 */
- //fetchFragment(index: number): Promise<PlayerFragment>
 
   // --- 生命周期与控制 ------------------------------------------------------
 
@@ -84,15 +70,6 @@ export interface BasePlayerSession {
 
   /** 订阅事件，返回取消订阅函数。 */
   on<K extends keyof PlayerEvents>(event: K, cb: PlayerEvents[K]): () => void
-
-  /** 可选：MSE → 本地全量 Blob 解密降级（仅 direct 引擎实现）。 */
-  fallbackToBlob?(startSec?: number): Promise<void>
-}
-
-/** 工厂 hints：把组件侧的偏好 / 环境能力传给引擎选择逻辑。 */
-export interface PlayerHints {
-  preferProxy: boolean
-  ffmpegAvailable: boolean
 }
 
 /** 类型安全的事件发射器接口（闭包工厂产出）。 */
@@ -401,10 +378,6 @@ export function createPlayerSession(
       ctx.abortCtrl.abort()
       adapter.cleanup()
       ctx.unbridgeVideoEvents()
-    },
-
-    fallbackToBlob(startSec?: number) {
-      return adapter.fallbackToBlob?.(startSec) ?? Promise.resolve()
     },
   }
 }

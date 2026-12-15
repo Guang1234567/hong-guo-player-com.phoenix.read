@@ -302,13 +302,14 @@ async function loadSeries(id: string) {
       target = episodes.value.find((e) => e.number === queryEp)
     } else if (saved) {
       target = episodes.value.find((e) => e.id === saved.episodeId || e.number === saved.episodeNumber)
-      if (target) {
-        const dur = saved.duration || target.duration_seconds || 0
-        if (saved.position > 3 && (dur <= 0 || saved.position < dur - 5)) {
-          resumeSeconds.value = saved.position
-        } else {
-          resumeSeconds.value = 0
-        }
+    }
+    // 记忆进度仅当属于本次目标集时恢复；queryEp 直接定位到某集时同样套用，避免重进从头播。
+    if (target && saved && (saved.episodeId === target.id || saved.episodeNumber === target.number)) {
+      const dur = saved.duration || target.duration_seconds || 0
+      if (saved.position > 3 && (dur <= 0 || saved.position < dur - 5)) {
+        resumeSeconds.value = saved.position
+      } else {
+        resumeSeconds.value = 0
       }
     }
     if (!target && episodes.value.length) {

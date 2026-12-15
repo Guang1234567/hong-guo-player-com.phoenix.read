@@ -31,6 +31,12 @@ func NewManager(b Backend, dllDir string) *Manager {
 // Backend 回落后端能力端口。
 func (m *Manager) Backend() Backend { return m.backend }
 
+// ParsedTable 暴露静态样本表查询（内部 parsedTable 的导出包装），供 global 子包读取整集
+// 时长等元数据；取表失败返回错误，调用方不阻断播放、留前端按剧集元数据兜底。
+func (m *Manager) ParsedTable(ctx context.Context, src Source) (*mp4box.ParsedMp4, error) {
+	return m.parsedTable(ctx, src)
+}
+
 // DllDir ffmpeg dll 目录。
 func (m *Manager) DllDir() string { return m.dllDir }
 

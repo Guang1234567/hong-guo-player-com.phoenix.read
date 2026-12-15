@@ -254,9 +254,39 @@ func (m *fragmentCore) InitBytes() []byte {
 }
 
 // FragBytes 从缓冲剥离 moof + mdat，作为 media segment 返回（可含多个 moof）；
-// ftyp/moov/mfra 不纳入。
+// ftyp/moov/mfra 不纳入。片内归一化到 0 起，全局位置交前端 timestampOffset 拼轴（旧通路）。
 func (m *fragmentCore) FragBytes() []byte {
 	return collectBoxes(m.Bytes(), "moof", "mdat")
+}
+
+// GlobalFragBytes 全局连续轴口径：剥离 moof/mdat 后，按各轨首包全局基准把 tfdt 基准回写成
+// 整集解码位置，分片自带绝对轴，前端 offset 置 0。包内归一化仍走片内归零，回写只平移 tfdt
+// 基准，不改帧内相对偏移；负基准钳到 0，前导预热段丢弃。供 single/dual_buf_global 子包调用。
+func (m *fragmentCore) GlobalFragBytes() []byte {
+	frag := collectBoxes(m.Bytes(), "moof", "mdat")
+	return rewriteFragGlobalTfdt(frag, m.globalTrackBases())
+}
+
+// Mapped 报告输入流号 inIdx 是否被本封装器映射到某条输出轨（字幕等丢弃轨返回 false）。
+// 供喂片循环判断未被接管的包是否需要手动 unref。
+func (m *fragmentCore) Mapped(inIdx int) bool {
+	return inIdx >= 0 && inIdx < len(m.mapping) && m.mapping[inIdx] >= 0
+}
+
+// globalTrackBases 按 outStreams 顺序导出各轨全局解码基准（输出 timescale 刻度）：切片序号
+// 对应 outIdx，供分片 tfdt 按 traf 顺序回写。负基准钳到 0。基准刻度来自 normalize 时 rescale
+// 到输出流 tb 后的首包 baseTs，无需再跨 timescale 换算（双轨各自基准天然按自身 tb 刻度，
+// 规避两轨共用同一整数刻度的同轴错位）。
+func (m *fragmentCore) globalTrackBases() []int64 {
+	bases := make([]int64, len(m.outStreams))
+	for outIdx := range m.outStreams {
+		base := m.baseTs[outIdx]
+		if base < 0 {
+			base = 0
+		}
+		bases[outIdx] = base
+	}
+	return bases
 }
 
 // Close 写封装尾并释放上下文/AVIO；可重复调用。

@@ -138,3 +138,58 @@ func (s *Service) ServeVffMseDualPlay(w http.ResponseWriter, r *http.Request, to
 	}
 	s.vffmse.ServeDualPlay(w, r, toVffMseSource(entry), seekPts, seekTick)
 }
+
+// parseVffMseGlobalSeek 解析 global 通路 play 请求的 seek_pts / seek_tick，口径与旧通路一致。
+func parseVffMseGlobalSeek(r *http.Request) (float64, int64) {
+	seekPts := -1.0
+	if raw := r.URL.Query().Get("seek_pts"); raw != "" {
+		if v, err := strconv.ParseFloat(raw, 64); err == nil && v >= 0 {
+			seekPts = v
+		}
+	}
+	seekTick := int64(-1)
+	if raw := r.URL.Query().Get("seek_tick"); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v >= 0 {
+			seekTick = v
+		}
+	}
+	return seekPts, seekTick
+}
+
+// ServeVffMseSingleGlobalInit 单 SB 全局轴 init 入口；准入与旧 vffmse 通路一致。
+func (s *Service) ServeVffMseSingleGlobalInit(w http.ResponseWriter, r *http.Request, token string) {
+	entry := s.lookupVffMseEntry(w, r, token)
+	if entry == nil {
+		return
+	}
+	s.vffSingleGlobal.ServeInit(w, r, toVffMseSource(entry))
+}
+
+// ServeVffMseSingleGlobalPlay 单 SB 全局轴 play 入口。
+func (s *Service) ServeVffMseSingleGlobalPlay(w http.ResponseWriter, r *http.Request, token string) {
+	entry := s.lookupVffMseEntry(w, r, token)
+	if entry == nil {
+		return
+	}
+	seekPts, seekTick := parseVffMseGlobalSeek(r)
+	s.vffSingleGlobal.ServePlay(w, r, toVffMseSource(entry), seekPts, seekTick)
+}
+
+// ServeVffMseDualGlobalInit 双 SB 全局轴 init 入口。
+func (s *Service) ServeVffMseDualGlobalInit(w http.ResponseWriter, r *http.Request, token string) {
+	entry := s.lookupVffMseEntry(w, r, token)
+	if entry == nil {
+		return
+	}
+	s.vffDualGlobal.ServeInit(w, r, toVffMseSource(entry))
+}
+
+// ServeVffMseDualGlobalPlay 双 SB 全局轴 play 入口。
+func (s *Service) ServeVffMseDualGlobalPlay(w http.ResponseWriter, r *http.Request, token string) {
+	entry := s.lookupVffMseEntry(w, r, token)
+	if entry == nil {
+		return
+	}
+	seekPts, seekTick := parseVffMseGlobalSeek(r)
+	s.vffDualGlobal.ServePlay(w, r, toVffMseSource(entry), seekPts, seekTick)
+}

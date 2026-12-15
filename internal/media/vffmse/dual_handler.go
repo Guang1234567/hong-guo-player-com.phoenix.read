@@ -27,16 +27,16 @@ func (m *Manager) ServeDualInit(w http.ResponseWriter, r *http.Request, src Sour
 	}
 	defer dem.Close()
 
-	dual, err := newDualMuxer(dem)
+	dual, err := NewDualMuxer(dem)
 	if err != nil {
 		m.backend.Logf("vffmse dual init muxer episode=%s: %v", src.EpisodeID, err)
 		http.Error(w, "vffmse dual init unavailable", http.StatusBadGateway)
 		return
 	}
-	defer dual.close()
+	defer dual.Close()
 
-	vInit := dual.videoInit()
-	aInit := dual.audioInit()
+	vInit := dual.VideoInit()
+	aInit := dual.AudioInit()
 	if len(vInit) == 0 {
 		m.backend.Logf("vffmse dual init empty episode=%s", src.EpisodeID)
 		http.Error(w, "vffmse dual init empty", http.StatusBadGateway)
@@ -103,26 +103,25 @@ func (m *Manager) ServeDualPlay(w http.ResponseWriter, r *http.Request, src Sour
 	}
 	dem.Flush()
 
-	dual, err := newDualMuxer(dem)
+	dual, err := NewDualMuxer(dem)
 	if err != nil {
 		m.backend.Logf("vffmse dual play muxer episode=%s pts=%.2f: %v", src.EpisodeID, seekPts, err)
 		http.Error(w, "vffmse dual play unavailable", http.StatusBadGateway)
 		return
 	}
-
 	logf := func(format string, args ...any) {
 		m.backend.Logf("vffmse dual episode=%s "+format, append([]any{src.EpisodeID}, args...)...)
 	}
-	seg, err := feedDualSegment(dem, dual, vIdx, seekPts, logf)
+	seg, err := FeedDualSegment(dem, dual, vIdx, seekPts, logf)
 	if err != nil {
 		m.backend.Logf("vffmse dual play feed episode=%s pts=%.2f: %v", src.EpisodeID, seekPts, err)
 		http.Error(w, "vffmse dual play unavailable", http.StatusBadGateway)
 		return
 	}
-	dual.close()
+	dual.Close()
 
-	vFrag := dual.videoFrag()
-	aFrag := dual.audioFrag()
+	vFrag := dual.VideoFrag()
+	aFrag := dual.AudioFrag()
 	if len(vFrag) == 0 {
 		m.backend.Logf("vffmse dual play empty episode=%s pts=%.2f", src.EpisodeID, seekPts)
 		http.Error(w, "vffmse dual play empty", http.StatusBadGateway)
@@ -133,17 +132,17 @@ func (m *Manager) ServeDualPlay(w http.ResponseWriter, r *http.Request, src Sour
 	w.Header().Set("Cache-Control", "private, max-age=1800")
 	w.Header().Set("X-Video-Bytes", strconv.Itoa(len(vFrag)))
 	w.Header().Set("X-Audio-Bytes", strconv.Itoa(len(aFrag)))
-	if seg.videoStartDtsSec >= 0 {
-		w.Header().Set("X-Video-Start-Dts-Sec", strconv.FormatFloat(seg.videoStartDtsSec, 'f', 3, 64))
+	if seg.VideoStartDtsSec >= 0 {
+		w.Header().Set("X-Video-Start-Dts-Sec", strconv.FormatFloat(seg.VideoStartDtsSec, 'f', 3, 64))
 	}
-	if dual.hasAudio() && seg.audioStartDtsSec >= 0 {
-		w.Header().Set("X-Audio-Start-Dts-Sec", strconv.FormatFloat(seg.audioStartDtsSec, 'f', 3, 64))
+	if dual.HasAudio() && seg.AudioStartDtsSec >= 0 {
+		w.Header().Set("X-Audio-Start-Dts-Sec", strconv.FormatFloat(seg.AudioStartDtsSec, 'f', 3, 64))
 	}
-	if seg.nextKeyPtsSec >= 0 {
-		w.Header().Set("X-Next-Key-Pts-Sec", strconv.FormatFloat(seg.nextKeyPtsSec, 'f', 3, 64))
+	if seg.NextKeyPtsSec >= 0 {
+		w.Header().Set("X-Next-Key-Pts-Sec", strconv.FormatFloat(seg.NextKeyPtsSec, 'f', 3, 64))
 	}
-	if seg.nextKeyPtsTick >= 0 {
-		w.Header().Set("X-Next-Key-Pts-Tick", strconv.FormatInt(seg.nextKeyPtsTick, 10))
+	if seg.NextKeyPtsTick >= 0 {
+		w.Header().Set("X-Next-Key-Pts-Tick", strconv.FormatInt(seg.NextKeyPtsTick, 10))
 	}
 	if pt, err := m.parsedTable(r.Context(), src); err == nil && pt != nil && pt.DurationSec > 0 {
 		w.Header().Set("X-Duration-Sec", strconv.FormatFloat(pt.DurationSec, 'f', 3, 64))
@@ -154,5 +153,5 @@ func (m *Manager) ServeDualPlay(w http.ResponseWriter, r *http.Request, src Sour
 		_, _ = w.Write(aFrag)
 	}
 	m.backend.Logf("vffmse dual play episode=%s pts=%.2f video=%d audio=%d vStartDts=%.2f aStartDts=%.2f nextKeyPts=%.2f nextTick=%d",
-		src.EpisodeID, seekPts, len(vFrag), len(aFrag), seg.videoStartDtsSec, seg.audioStartDtsSec, seg.nextKeyPtsSec, seg.nextKeyPtsTick)
+		src.EpisodeID, seekPts, len(vFrag), len(aFrag), seg.VideoStartDtsSec, seg.AudioStartDtsSec, seg.NextKeyPtsSec, seg.NextKeyPtsTick)
 }

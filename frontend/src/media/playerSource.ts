@@ -61,8 +61,14 @@ export function getStandardMediaSource(): MediaSourceCtorLike | null {
 
 // --- 引擎适配器接口 ----------------------------------------------------------
 
-/** 播放引擎类型：直连本地解密 / 后端代理 MSE / vffmse 后端分段 MSE（单 sb）/ vffmse 双 sb。 */
-export type PlayerMode = 'direct' | 'proxy' | 'vffmse' | 'vffmse-dual'
+/** 播放引擎类型：直连本地解密 / 后端代理 MSE / vffmse 后端分段 MSE（单 sb / 双 sb）/ 全局轴两个变体。 */
+export type PlayerMode =
+  | 'direct'
+  | 'proxy'
+  | 'vffmse'
+  | 'vffmse-dual'
+  | 'vffmse-global'
+  | 'vffmse-dual-global'
 
 /** 分片时间范围（用于 seek 定位）。 */
 export interface PlayerSegmentRange {

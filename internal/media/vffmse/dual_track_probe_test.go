@@ -28,14 +28,14 @@ func TestDualTrackFragment(t *testing.T) {
 	}
 	defer dem.Close()
 
-	dual, err := newDualMuxer(dem)
+	dual, err := NewDualMuxer(dem)
 	if err != nil {
 		t.Fatalf("dual muxer: %v", err)
 	}
 
 	// 喂包前取双 init。
-	vInit := dual.videoInit()
-	aInit := dual.audioInit()
+	vInit := dual.VideoInit()
+	aInit := dual.AudioInit()
 
 	const maxFeed = 120
 	feed := 0
@@ -47,7 +47,7 @@ func TestDualTrackFragment(t *testing.T) {
 			}
 			t.Fatalf("read_frame: code %d", ret)
 		}
-		took, err := dual.feed(dem, dem.Pkt())
+		took, err := dual.Feed(dem, dem.Pkt())
 		if err != nil {
 			t.Fatalf("feed packet: %v", err)
 		}
@@ -57,15 +57,14 @@ func TestDualTrackFragment(t *testing.T) {
 		feed++
 	}
 
-	dual.close()
-	vFrag := dual.videoFrag()
-	aFrag := dual.audioFrag()
+	dual.Close()
+	vFrag := dual.VideoFrag()
+	aFrag := dual.AudioFrag()
 
-	t.Logf("sample=%s packets=%d video=%d audio=%d hasAudio=%v",
-		filepath.Base(mp4), feed, dual.videoPackets, dual.audioPackets, dual.hasAudio())
-	t.Logf("video init=%d bytes frag=%d bytes startDts=%.3f", len(vInit), len(vFrag), dual.videoStartDtsSec)
-	if dual.hasAudio() {
-		t.Logf("audio init=%d bytes frag=%d bytes startDts=%.3f", len(aInit), len(aFrag), dual.audioStartDtsSec)
+	t.Logf("sample=%s packets=%d hasAudio=%v", filepath.Base(mp4), feed, dual.HasAudio())
+	t.Logf("video init=%d bytes frag=%d bytes", len(vInit), len(vFrag))
+	if dual.HasAudio() {
+		t.Logf("audio init=%d bytes frag=%d bytes", len(aInit), len(aFrag))
 	}
 
 	// 视频轨断言。
@@ -90,7 +89,7 @@ func TestDualTrackFragment(t *testing.T) {
 	}
 
 	// 音频轨断言（有音频轨时）。
-	if dual.hasAudio() {
+	if dual.HasAudio() {
 		if len(aInit) == 0 || len(aFrag) == 0 {
 			t.Fatal("audio init/fragment empty")
 		}
@@ -113,7 +112,7 @@ func TestDualTrackFragment(t *testing.T) {
 		t.Fatalf("write video spike: %v", err)
 	}
 	t.Logf("video spike written: %s", vOut)
-	if dual.hasAudio() {
+	if dual.HasAudio() {
 		aOut := filepath.Join("..", "..", "..", "bin", "dual_audio.mp4")
 		if err := os.WriteFile(aOut, append(append([]byte{}, aInit...), aFrag...), 0o644); err != nil {
 			t.Fatalf("write audio spike: %v", err)

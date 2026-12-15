@@ -24,6 +24,8 @@ import (
 
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vff"
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vffmse"
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vffmse/dual_buf_global"
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vffmse/single_buf_global"
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vmp4"
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/parallel"
 	"github.com/beilunyang/openhongguo/sdk"
@@ -146,6 +148,9 @@ type Service struct {
 	// vffmse 路线管理器：libavformat demux + 关键帧分段 fMP4，前端 MSE 消费；
 	// 与 vmp4/vff 同级并行；段表元数据缓存收敛到 vffmse 子包。
 	vffmse *vffmse.Manager
+	// vffmse 全局连续轴子包：复用父包封装内核/喂片/seek 契约，分片 tfdt 回写整集绝对位置。
+	vffSingleGlobal *single_buf_global.Manager
+	vffDualGlobal   *dual_buf_global.Manager
 }
 
 // Config configures the media proxy/decrypt service.
@@ -221,6 +226,8 @@ func NewService(cfg Config) (*Service, error) {
 	s.vff = vff.NewManager(s, vffDllDir(ffmpegPath))
 	logger.Printf("vff dll dir : %s", s.vff.DllDir())
 	s.vffmse = vffmse.NewManager(s, vffDllDir(ffmpegPath))
+	s.vffSingleGlobal = single_buf_global.NewManager(s.vffmse)
+	s.vffDualGlobal = dual_buf_global.NewManager(s.vffmse)
 
 	go s.cleanupLoop()
 	return s, nil

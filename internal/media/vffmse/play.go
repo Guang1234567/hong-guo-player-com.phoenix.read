@@ -122,7 +122,7 @@ func (m *Manager) ServePlay(w http.ResponseWriter, r *http.Request, src Source, 
 	}
 	defer mx.Close()
 
-	segStartDtsSec, nextKeyPtsSec, nextKeyPtsTick, err := feedPlaySegment(dem, mx, vIdx, aIdx, seekPts, func(format string, args ...any) {
+	segStartDtsSec, nextKeyPtsSec, nextKeyPtsTick, err := FeedPlaySegment(dem, mx, vIdx, aIdx, seekPts, func(format string, args ...any) {
 		m.backend.Logf("vffmse play episode=%s pts=%.2f "+format,
 			append([]any{src.EpisodeID, seekPts}, args...)...)
 	})
@@ -159,7 +159,28 @@ func (m *Manager) ServePlay(w http.ResponseWriter, r *http.Request, src Source, 
 		src.EpisodeID, seekPts, len(data), segStartDtsSec, nextKeyPtsSec, nextKeyPtsTick)
 }
 
-// feedPlaySegment 从当前 seek 位置喂到本片边界：已喂视频包后再遇视频关键帧即收片；
+// SeekTo 按呈现轴 PTS + BACKWARD 落到关键帧：seekTick 无损刻度锚点优先，否则 seekPts 按视频流
+// timebase 换算刻度；落位后 Flush 清库内缓冲。供 global 子包复用同一 seek 契约，旧通路未改动。
+func SeekTo(dem *binding.Demuxer, vIdx int, seekPts float64, seekTick int64) error {
+	tbNum, tbDen := streamTimeBase(dem, vIdx)
+	var seekTs int64
+	if seekTick >= 0 {
+		seekTs = seekTick
+	} else {
+		seekSec := seekPts
+		if seekSec < 0 {
+			seekSec = 0
+		}
+		seekTs = int64(seekSec * float64(tbDen) / float64(tbNum))
+	}
+	if err := dem.Seek(vIdx, seekTs, binding.SeekBackward); err != nil {
+		return err
+	}
+	dem.Flush()
+	return nil
+}
+
+// FeedPlaySegment 从当前 seek 位置喂到本片边界：已喂视频包后再遇视频关键帧即收片；
 // 累计时长/字节达到上限后顺延到下一个关键帧收片。音频包随视频片一起喂入；被丢弃
 // 轨由调用侧 unref。logf 为诊断日志回调（可为 nil）。seekPts 为本次请求的呈现轴 PTS
 // 目标秒（仅日志与落点参考）。
@@ -168,7 +189,7 @@ func (m *Manager) ServePlay(w http.ResponseWriter, r *http.Request, src Source, 
 // 与分片 tfdt 解码基准同轴）；nextKeyPtsSec：收片时跳出本片的那个视频关键帧 **PTS 呈现
 // 轴秒**（前端水位比较用）；nextKeyPtsTick：同一关键帧 **PTS 原始流刻度整数**（下一片
 // 无损回传喂库）；读到 EOF 或无下一关键帧时两者均返回 -1。
-func feedPlaySegment(
+func FeedPlaySegment(
 	dem *binding.Demuxer,
 	mx *FragmentMuxer,
 	vIdx int,
@@ -333,7 +354,7 @@ func feedPlaySegment(
 		}
 
 		// 丢弃轨未被封装器接管，需手动 unref；映射轨已被库复位。
-		if inIdx < 0 || inIdx >= len(mx.mapping) || mx.mapping[inIdx] < 0 {
+		if !mx.Mapped(inIdx) {
 			lib.PacketUnref(dem.Pkt())
 		}
 	}

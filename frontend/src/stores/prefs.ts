@@ -1,7 +1,13 @@
 import { reactive, watch } from 'vue'
 import type { RemuxRoute } from '@/api/client'
 
-export type PlaybackMode = 'proxy' | 'direct' | 'vffmse' | 'vffmse-dual'
+export type PlaybackMode =
+  | 'proxy'
+  | 'direct'
+  | 'vffmse'
+  | 'vffmse-dual'
+  | 'vffmse-global'
+  | 'vffmse-dual-global'
 
 export interface PlayerPrefs {
   volume: number
@@ -50,7 +56,9 @@ function loadPrefs(): PlayerPrefs {
       playbackMode:
         parsed.playbackMode === 'direct' ||
         parsed.playbackMode === 'vffmse' ||
-        parsed.playbackMode === 'vffmse-dual'
+        parsed.playbackMode === 'vffmse-dual' ||
+        parsed.playbackMode === 'vffmse-global' ||
+        parsed.playbackMode === 'vffmse-dual-global'
           ? parsed.playbackMode
           : 'proxy',
       remuxRoute: parsed.remuxRoute === 'vff' ? 'vff' : 'vmp4',

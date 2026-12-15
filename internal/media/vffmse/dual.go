@@ -7,12 +7,12 @@ import (
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/ffmpeg_binding"
 )
 
-// dualMuxer 是双 sb 路线的后端装配：视频、音频各持一个单轨 TrackFragmentMuxer，同一
+// DualMuxer 是双 sb 路线的后端装配：视频、音频各持一个单轨 TrackFragmentMuxer，同一
 // demuxer 读出的包按轨分流到对应封装器。与旧混装单 muxer 通路（feedPlaySegment）并存。
 //
 // 各轨独立归一化到片内从 0 起，首包全局 DTS 解码秒记为起点水位，供双 sb 各自
 // timestampOffset 对齐使用；音频轨可选，无音频容器时 audio 为 nil。
-type dualMuxer struct {
+type DualMuxer struct {
 	video *TrackFragmentMuxer
 	audio *TrackFragmentMuxer
 	vIdx  int
@@ -24,9 +24,9 @@ type dualMuxer struct {
 	audioPackets     int
 }
 
-// newDualMuxer 基于已打开的 Demuxer 建双轨封装器：视频轨必建，音频轨缺失/不可复制时
-// audio 置 nil（hasAudio()=false），不视为致命错误。
-func newDualMuxer(dem *binding.Demuxer) (*dualMuxer, error) {
+// NewDualMuxer 基于已打开的 Demuxer 建双轨封装器：视频轨必建，音频轨缺失/不可复制时
+// audio 置 nil（HasAudio()=false），不视为致命错误。
+func NewDualMuxer(dem *binding.Demuxer) (*DualMuxer, error) {
 	vIdx, err := dem.VideoStreamIndex()
 	if err != nil {
 		return nil, err
@@ -35,7 +35,7 @@ func newDualMuxer(dem *binding.Demuxer) (*dualMuxer, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &dualMuxer{
+	d := &DualMuxer{
 		video:            vMux,
 		vIdx:             vIdx,
 		videoStartDtsSec: -1,
@@ -59,7 +59,7 @@ func newDualMuxer(dem *binding.Demuxer) (*dualMuxer, error) {
 // feed 把一包分流到对应单轨 muxer。返回 true 表示已被某条轨接管（库内 packet 已被
 // write_frame 复位）；返回 false 表示未接管（字幕等丢弃轨），由调用方负责 unref。
 // 起点 DTS 必须在 WriteRawPacket 之前读取——封装器归一化会改写包内时间戳。
-func (d *dualMuxer) feed(dem *binding.Demuxer, pkt uintptr) (bool, error) {
+func (d *DualMuxer) Feed(dem *binding.Demuxer, pkt uintptr) (bool, error) {
 	p := (*binding.AvPacket)(unsafe.Pointer(pkt))
 	inIdx := int(p.StreamIndex)
 	switch inIdx {
@@ -110,58 +110,67 @@ func (d *dualMuxer) feed(dem *binding.Demuxer, pkt uintptr) (bool, error) {
 	return false, nil
 }
 
-func (d *dualMuxer) hasAudio() bool { return d.audio != nil }
+func (d *DualMuxer) HasAudio() bool { return d.audio != nil }
 
-func (d *dualMuxer) videoInit() []byte { return d.video.InitBytes() }
-func (d *dualMuxer) audioInit() []byte {
+func (d *DualMuxer) VideoInit() []byte { return d.video.InitBytes() }
+func (d *DualMuxer) AudioInit() []byte {
 	if d.audio == nil {
 		return nil
 	}
 	return d.audio.InitBytes()
 }
-func (d *dualMuxer) videoFrag() []byte { return d.video.FragBytes() }
-func (d *dualMuxer) audioFrag() []byte {
+func (d *DualMuxer) VideoFrag() []byte { return d.video.FragBytes() }
+func (d *DualMuxer) AudioFrag() []byte {
 	if d.audio == nil {
 		return nil
 	}
 	return d.audio.FragBytes()
 }
 
-// close 关闭两条轨封装器；可重复调用由底层 muxer 兜底。
-func (d *dualMuxer) close() {
+// VideoGlobalFrag / AudioGlobalFrag 全局连续轴口径分片：tfdt 基准回写到整集绝对位置。
+func (d *DualMuxer) VideoGlobalFrag() []byte { return d.video.GlobalFragBytes() }
+func (d *DualMuxer) AudioGlobalFrag() []byte {
+	if d.audio == nil {
+		return nil
+	}
+	return d.audio.GlobalFragBytes()
+}
+
+// Close 关闭两条轨封装器；可重复调用由底层 muxer 兜底。
+func (d *DualMuxer) Close() {
 	d.video.Close()
 	if d.audio != nil {
 		d.audio.Close()
 	}
 }
 
-// dualSegment 是双轨一片的回传统计：两轨起点解码轴 DTS 秒（各自 timestampOffset 对齐用），
+// DualSegment 是双轨一片的回传统计：两轨起点解码轴 DTS 秒（各自 timestampOffset 对齐用），
 // 以及跳出本片的下一视频关键帧呈现锚点（PTS 秒 + 原始刻度整数）。
-type dualSegment struct {
-	videoStartDtsSec float64
-	audioStartDtsSec float64
-	nextKeyPtsSec     float64
-	nextKeyPtsTick    int64
+type DualSegment struct {
+	VideoStartDtsSec float64
+	AudioStartDtsSec float64
+	NextKeyPtsSec    float64
+	NextKeyPtsTick   int64
 }
 
-// feedDualSegment 从当前 seek 位置喂到本片边界，包分流进双单轨 muxer。收片规则与
-// feedPlaySegment 一致：起点必须落视频关键帧；已出视频包后再遇视频关键帧即收片，该帧
+// FeedDualSegment 从当前 seek 位置喂到本片边界，包分流进双单轨 muxer。收片规则与
+// FeedPlaySegment 一致：起点必须落视频关键帧；已出视频包后再遇视频关键帧即收片，该帧
 // 不写本片、留给下一片；时长/字节封顶仅顺延到下一关键帧，不在非关键帧硬切。
 //
 // 与旧单 muxer 通路的区别：**不按视频水位超前裁音频**——音频包完整跟随本片，A/V 对齐
 // 交解码器按 PTS 时钟完成（mpv 式同步）；这里只保留末帧水位诊断日志。
-func feedDualSegment(
+func FeedDualSegment(
 	dem *binding.Demuxer,
-	d *dualMuxer,
+	d *DualMuxer,
 	vIdx int,
 	seekPts float64,
 	logf func(format string, args ...any),
-) (dualSegment, error) {
+) (DualSegment, error) {
 	lib := dem.Lib()
 	fedVideo := false
 	tbNum, tbDen := streamTimeBase(dem, vIdx)
 	aNum, aDen := 1, 1
-	if d.hasAudio() {
+	if d.HasAudio() {
 		aNum, aDen = streamTimeBase(dem, d.aIdx)
 	}
 
@@ -179,14 +188,14 @@ func feedDualSegment(
 					gap := lastAudioPtsSec - lastVideoPtsSec
 					logf("dual tail video=%.2f audio=%.2f gap(a-v)=%.2f", lastVideoPtsSec, lastAudioPtsSec, gap)
 				}
-				return dualSegment{
-					videoStartDtsSec: d.videoStartDtsSec,
-					audioStartDtsSec: d.audioStartDtsSec,
-					nextKeyPtsSec:    -1,
-					nextKeyPtsTick:   -1,
+				return DualSegment{
+					VideoStartDtsSec: d.videoStartDtsSec,
+					AudioStartDtsSec: d.audioStartDtsSec,
+					NextKeyPtsSec:   -1,
+					NextKeyPtsTick:  -1,
 				}, nil
 			}
-			return dualSegment{}, binding.NewFatalError("av_read_frame", int32(ret))
+			return DualSegment{}, binding.NewFatalError("av_read_frame", int32(ret))
 		}
 
 		p := (*binding.AvPacket)(unsafe.Pointer(dem.Pkt()))
@@ -219,11 +228,11 @@ func feedDualSegment(
 					p.PTS, p.DTS, nextSec, nextDtsSec, nalDesc)
 			}
 			lib.PacketUnref(dem.Pkt())
-			return dualSegment{
-				videoStartDtsSec: d.videoStartDtsSec,
-				audioStartDtsSec: d.audioStartDtsSec,
-				nextKeyPtsSec:    nextSec,
-				nextKeyPtsTick:    nextTick,
+			return DualSegment{
+				VideoStartDtsSec: d.videoStartDtsSec,
+				AudioStartDtsSec: d.audioStartDtsSec,
+				NextKeyPtsSec:    nextSec,
+				NextKeyPtsTick:   nextTick,
 			}, nil
 		}
 
@@ -241,13 +250,13 @@ func feedDualSegment(
 		if inIdx == vIdx {
 			vPtsSec = ptsToSec(p.PTS, tbNum, tbDen)
 			vDtsSec = dtsToSec(p.DTS, tbNum, tbDen)
-		} else if d.hasAudio() && inIdx == d.aIdx {
+		} else if d.HasAudio() && inIdx == d.aIdx {
 			aSec = ptsToSec(p.PTS, aNum, aDen)
 		}
 
-		took, err := d.feed(dem, dem.Pkt())
+		took, err := d.Feed(dem, dem.Pkt())
 		if err != nil {
-			return dualSegment{}, err
+			return DualSegment{}, err
 		}
 		if !took {
 			lib.PacketUnref(dem.Pkt())
@@ -270,7 +279,7 @@ func feedDualSegment(
 					}
 				}
 			}
-		} else if d.hasAudio() && inIdx == d.aIdx {
+		} else if d.HasAudio() && inIdx == d.aIdx {
 			if aSec >= 0 {
 				lastAudioPtsSec = aSec
 			}

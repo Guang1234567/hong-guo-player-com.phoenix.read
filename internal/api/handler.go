@@ -165,6 +165,11 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	// 前端双 SourceBuffer 接线后切换；/dual_init 双 init、/dual_play 双分片。
 	mux.HandleFunc("GET /api/vffmse/{token}/dual_init", s.handleVffMseDualInit)
 	mux.HandleFunc("GET /api/vffmse/{token}/dual_play", s.handleVffMseDualPlay)
+	// vffmse 全局连续轴通路：分片 tfdt 回写整集绝对位置，前端 offset 恒 0；单 SB / 双 SB 各一对。
+	mux.HandleFunc("GET /api/vffmse/{token}/global_init", s.handleVffMseSingleGlobalInit)
+	mux.HandleFunc("GET /api/vffmse/{token}/global_play", s.handleVffMseSingleGlobalPlay)
+	mux.HandleFunc("GET /api/vffmse/{token}/dual_global_init", s.handleVffMseDualGlobalInit)
+	mux.HandleFunc("GET /api/vffmse/{token}/dual_global_play", s.handleVffMseDualGlobalPlay)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -802,6 +807,22 @@ func (s *Server) handleVffMseDualInit(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleVffMseDualPlay(w http.ResponseWriter, r *http.Request) {
 	s.media.ServeVffMseDualPlay(w, r, r.PathValue("token"))
+}
+
+func (s *Server) handleVffMseSingleGlobalInit(w http.ResponseWriter, r *http.Request) {
+	s.media.ServeVffMseSingleGlobalInit(w, r, r.PathValue("token"))
+}
+
+func (s *Server) handleVffMseSingleGlobalPlay(w http.ResponseWriter, r *http.Request) {
+	s.media.ServeVffMseSingleGlobalPlay(w, r, r.PathValue("token"))
+}
+
+func (s *Server) handleVffMseDualGlobalInit(w http.ResponseWriter, r *http.Request) {
+	s.media.ServeVffMseDualGlobalInit(w, r, r.PathValue("token"))
+}
+
+func (s *Server) handleVffMseDualGlobalPlay(w http.ResponseWriter, r *http.Request) {
+	s.media.ServeVffMseDualGlobalPlay(w, r, r.PathValue("token"))
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {

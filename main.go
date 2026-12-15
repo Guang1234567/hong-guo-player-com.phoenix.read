@@ -115,10 +115,10 @@ func newApp() (*app, error) {
 	logger := log.New(os.Stdout, "[hong-guo-player] ", log.LstdFlags)
 
 	mediaSvc, err := media.NewService(media.Config{
-		CacheDir:   filepath.Join(dirs.Data, "media-cache"),
-		MaxCacheMB: envInt64("HGPP_CACHE_MAX_MB", 512),
-		FFmpegPath: envOr("HGPP_FFMPEG_PATH", ""),
-		Logger:     logger,
+		CacheDir:         filepath.Join(dirs.Data, "media-cache"),
+		MaxCacheMB:       envInt64("HGPP_CACHE_MAX_MB", 512),
+		FFmpegPath:       envOr("HGPP_FFMPEG_PATH", ""),
+		Logger:           logger,
 	})
 	if err != nil {
 		return nil, err
@@ -319,4 +319,12 @@ func envInt64(key string, fallback int64) int64 {
 		}
 	}
 	return fallback
+}
+
+func envBool(key string, fallback bool) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	return v == "1" || v == "true" || v == "yes" || v == "on"
 }

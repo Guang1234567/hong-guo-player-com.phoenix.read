@@ -12,6 +12,8 @@ import { runtimeStore } from '@/stores/runtime'
 import { createDirectPlayer, canAttemptDirect } from './directPlayer'
 import { createProxyPlayer, canAttemptProxy } from './proxyMsePlayer'
 import { createVffMsePlayer, createVffMseDualPlayer, canAttemptVffMse } from './vffmse/vffmsePlayer'
+import { createVffMseGlobalPlayer } from './vffmse/single_buf_global/player'
+import { createVffMseDualGlobalPlayer } from './vffmse/dual_buf_global/player'
 import type { BasePlayerSession, PlayerMode } from './playerSession'
 
 /**
@@ -25,10 +27,11 @@ import type { BasePlayerSession, PlayerMode } from './playerSession'
 function resolveMode(stream: StreamOption): PlayerMode | null {
   const ffmpegOk = runtimeStore.value.ffmpegAvailable !== false
 
-  // 用户选中 vffmse（单 sb）/ vffmse-dual（双 sb）：条件具备则沿用，不具备就地返回 null，
-  // 不向后回落。两条 MSE 通路资格一致（同 vffmse_url）。
-  if (prefsStore.playbackMode === 'vffmse' || prefsStore.playbackMode === 'vffmse-dual') {
-    return canAttemptVffMse(stream) ? prefsStore.playbackMode : null
+  // 用户选中 vffmse 系四条 MSE 通路（单 sb / 双 sb / 两个全局轴变体）：条件具备则沿用，
+  // 不具备就地返回 null，不向后回落。四条通路资格一致（同 vffmse_url）。
+  const vffMseModes: PlayerMode[] = ['vffmse', 'vffmse-dual', 'vffmse-global', 'vffmse-dual-global']
+  if (vffMseModes.includes(prefsStore.playbackMode as PlayerMode)) {
+    return canAttemptVffMse(stream) ? (prefsStore.playbackMode as PlayerMode) : null
   }
 
   const preferProxy = prefsStore.playbackMode === 'proxy' && ffmpegOk
@@ -56,6 +59,12 @@ export function createPlayer(
   }
   if (mode === 'vffmse-dual' && canAttemptVffMse(stream)) {
     return createVffMseDualPlayer(video, stream)
+  }
+  if (mode === 'vffmse-global' && canAttemptVffMse(stream)) {
+    return createVffMseGlobalPlayer(video, stream)
+  }
+  if (mode === 'vffmse-dual-global' && canAttemptVffMse(stream)) {
+    return createVffMseDualGlobalPlayer(video, stream)
   }
   if (mode === 'direct' && canAttemptDirect(stream)) {
     return createDirectPlayer(video, stream)

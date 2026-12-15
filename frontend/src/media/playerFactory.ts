@@ -11,7 +11,7 @@ import { prefsStore } from '@/stores/prefs'
 import { runtimeStore } from '@/stores/runtime'
 import { createDirectPlayer, canAttemptDirect } from './directPlayer'
 import { createProxyPlayer, canAttemptProxy } from './proxyMsePlayer'
-import { createVffMsePlayer, canAttemptVffMse } from './vffmse/vffmsePlayer'
+import { createVffMsePlayer, createVffMseDualPlayer, canAttemptVffMse } from './vffmse/vffmsePlayer'
 import type { BasePlayerSession, PlayerMode } from './playerSession'
 
 /**
@@ -25,9 +25,10 @@ import type { BasePlayerSession, PlayerMode } from './playerSession'
 function resolveMode(stream: StreamOption): PlayerMode | null {
   const ffmpegOk = runtimeStore.value.ffmpegAvailable !== false
 
-  // 用户选中 vffmse：条件具备则沿用，不具备就地返回 null，不向后回落。
-  if (prefsStore.playbackMode === 'vffmse') {
-    return canAttemptVffMse(stream) ? 'vffmse' : null
+  // 用户选中 vffmse（单 sb）/ vffmse-dual（双 sb）：条件具备则沿用，不具备就地返回 null，
+  // 不向后回落。两条 MSE 通路资格一致（同 vffmse_url）。
+  if (prefsStore.playbackMode === 'vffmse' || prefsStore.playbackMode === 'vffmse-dual') {
+    return canAttemptVffMse(stream) ? prefsStore.playbackMode : null
   }
 
   const preferProxy = prefsStore.playbackMode === 'proxy' && ffmpegOk
@@ -52,6 +53,9 @@ export function createPlayer(
   const mode = forceMode ?? resolveMode(stream)
   if (mode === 'vffmse' && canAttemptVffMse(stream)) {
     return createVffMsePlayer(video, stream)
+  }
+  if (mode === 'vffmse-dual' && canAttemptVffMse(stream)) {
+    return createVffMseDualPlayer(video, stream)
   }
   if (mode === 'direct' && canAttemptDirect(stream)) {
     return createDirectPlayer(video, stream)

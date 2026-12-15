@@ -161,6 +161,10 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	// appendBuffer；与 vmp4/vff 同级并行。两入口：init 段、play（seek_tick 刻度 / seek_pts 秒）。
 	mux.HandleFunc("GET /api/vffmse/{token}/init", s.handleVffMseInit)
 	mux.HandleFunc("GET /api/vffmse/{token}/play", s.handleVffMsePlay)
+	// vffmse dual（双 sb）路线：分轨双块出口，与上方混装单 sb 出口并存（节奏 2 并行），
+	// 前端双 SourceBuffer 接线后切换；/dual_init 双 init、/dual_play 双分片。
+	mux.HandleFunc("GET /api/vffmse/{token}/dual_init", s.handleVffMseDualInit)
+	mux.HandleFunc("GET /api/vffmse/{token}/dual_play", s.handleVffMseDualPlay)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -790,6 +794,14 @@ func (s *Server) handleVffMseInit(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleVffMsePlay(w http.ResponseWriter, r *http.Request) {
 	s.media.ServeVffMsePlay(w, r, r.PathValue("token"))
+}
+
+func (s *Server) handleVffMseDualInit(w http.ResponseWriter, r *http.Request) {
+	s.media.ServeVffMseDualInit(w, r, r.PathValue("token"))
+}
+
+func (s *Server) handleVffMseDualPlay(w http.ResponseWriter, r *http.Request) {
+	s.media.ServeVffMseDualPlay(w, r, r.PathValue("token"))
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {

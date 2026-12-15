@@ -107,3 +107,34 @@ func (s *Service) ServeVffMsePlay(w http.ResponseWriter, r *http.Request, token 
 	}
 	s.vffmse.ServePlay(w, r, toVffMseSource(entry), seekPts, seekTick)
 }
+
+// ServeVffMseDualInit 双 sb 路线 init 入口（分轨双块）；准入与旧通路一致。
+func (s *Service) ServeVffMseDualInit(w http.ResponseWriter, r *http.Request, token string) {
+	entry := s.lookupVffMseEntry(w, r, token)
+	if entry == nil {
+		return
+	}
+	s.vffmse.ServeDualInit(w, r, toVffMseSource(entry))
+}
+
+// ServeVffMseDualPlay 双 sb 路线 play 入口（分轨双块）；seek 入参口径与旧通路一致：
+// seek_tick 无损刻度锚点优先，否则 seek_pts 呈现秒换算。
+func (s *Service) ServeVffMseDualPlay(w http.ResponseWriter, r *http.Request, token string) {
+	entry := s.lookupVffMseEntry(w, r, token)
+	if entry == nil {
+		return
+	}
+	seekPts := -1.0
+	if raw := r.URL.Query().Get("seek_pts"); raw != "" {
+		if v, err := strconv.ParseFloat(raw, 64); err == nil && v >= 0 {
+			seekPts = v
+		}
+	}
+	seekTick := int64(-1)
+	if raw := r.URL.Query().Get("seek_tick"); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v >= 0 {
+			seekTick = v
+		}
+	}
+	s.vffmse.ServeDualPlay(w, r, toVffMseSource(entry), seekPts, seekTick)
+}

@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>弹幕算法对照：MyDouyin 参照 vs 本仓实现</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #1a1d24;
+    --panel2: #22262f;
+    --line: #2f343f;
+    --txt: #e6e9ef;
+    --muted: #9aa3b2;
+    --green: #34c77b;
+    --yellow: #f0b429;
+    --red: #ef5b5b;
+    --blue: #4ea1ff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 28px 22px 60px;
+    background: var(--bg);
+    color: var(--txt);
+    font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    line-height: 1.6;
+  }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  .sub { color: var(--muted); font-size: 14px; margin-bottom: 26px; }
+  .section { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 20px 22px; margin-bottom: 22px; }
+  .section h2 { font-size: 16px; margin: 0 0 14px; display: flex; align-items: center; gap: 8px; }
+  .tag { font-size: 12px; padding: 2px 10px; border-radius: 999px; }
+  .tag.green { background: rgba(52,199,123,.15); color: var(--green); }
+  .tag.yellow { background: rgba(240,180,41,.15); color: var(--yellow); }
+  .tag.red { background: rgba(239,91,91,.15); color: var(--red); }
+
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  .card { background: var(--panel2); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+  .card h3 { margin: 0 0 10px; font-size: 15px; }
+  .card.ref h3 { color: var(--blue); }
+  .card.ours h3 { color: var(--green); }
+  .card ul { margin: 0; padding-left: 18px; }
+  .card li { margin: 7px 0; font-size: 13.5px; color: var(--txt); }
+  .card li b { color: #fff; }
+  .muted { color: var(--muted); font-size: 12.5px; }
+
+  /* 轨道示意 */
+  .stage { position: relative; background: #0b0d10; border: 1px dashed var(--line); border-radius: 10px; height: 210px; margin-top: 12px; overflow: hidden; }
+  .lane { position: absolute; left: 0; right: 0; height: 30px; display: flex; align-items: center; }
+  .lane .num { position: absolute; left: 6px; font-size: 11px; color: #5b6270; }
+  .bullet { position: absolute; height: 22px; border-radius: 6px; background: rgba(255,255,255,.12); border: 1px solid rgba(255,255,255,.18); font-size: 12px; display: flex; align-items: center; padding: 0 10px; white-space: nowrap; }
+  .bullet.hover { background: rgba(0,0,0,.55); outline: 1px solid rgba(255,255,255,.35); z-index: 10; }
+  .arrow { position: absolute; color: var(--muted); font-size: 11px; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12.5px; }
+  td.item { font-weight: 600; white-space: nowrap; }
+  .kind { font-size: 12px; padding: 2px 9px; border-radius: 6px; white-space: nowrap; }
+  .kind.limit { background: rgba(240,180,41,.15); color: var(--yellow); }
+  .kind.strategy { background: rgba(239,91,91,.15); color: var(--red); }
+  .kind.cut { background: rgba(154,163,178,.15); color: var(--muted); }
+
+  .checklist { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px 22px; }
+  .checklist div { font-size: 13.5px; }
+  .checklist div::before { content: "✓"; color: var(--green); font-weight: 700; margin-right: 8px; }
+
+  .flow { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  .flow .step { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; font-size: 13px; margin: 8px 0; }
+  .flow .step b { color: #fff; }
+  .arrow-down { text-align: center; color: var(--muted); font-size: 14px; margin: 2px 0; }
+  .note { background: rgba(78,161,255,.08); border-left: 3px solid var(--blue); border-radius: 8px; padding: 12px 14px; font-size: 13px; margin-top: 12px; }
+  .note b { color: var(--blue); }
+  @media (max-width: 860px) { .cols, .flow { grid-template-columns: 1fr; } .checklist { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+
+<h1>弹幕算法对照：MyDouyin 参照仓 vs 本仓实现</h1>
+<div class="sub">参照：D:\…\margbug01\MyDouyin（Go 自研 GUI，internal/app/danmaku.go）　｜　本仓：frontend/src/components/danmaku/engine.ts + DanmakuLayer.vue</div>
+
+<!-- 结论 -->
+<div class="section">
+  <h2>一句话结论 <span class="tag green">骨架已对齐</span></h2>
+  <div class="cols">
+    <div class="card ref">
+      <h3>已经 1:1 对齐的调度骨架</h3>
+      <ul>
+        <li>7 条横向滚动轨道、轨高 30px、顶部偏移 14px、同轨间距 24px</li>
+        <li>字号 18px / 粗体 700、右 → 左滚动、白字重描边</li>
+        <li>相同弹幕归一化后折叠成 <b>×N</b> 角标，中点前可折入、过窗另起一条</li>
+        <li>徽章三档：&lt;10 金 / 10~49 橙 / ≥50 红，色值与角标字号对齐</li>
+        <li>悬停暂停单条、置顶、锁定事件；释放后按下1 / 上1 / 下2 / 上2… 就近换轨</li>
+        <li>双向「追不上」轨迹预判；seek 跳变超 2.5s 重建光标</li>
+      </ul>
+    </div>
+    <div class="card ours">
+      <h3>没 1:1 照搬的两类原因</h3>
+      <ul>
+        <li><b>① 平台拿不到等价数据</b>：参照是自研 GUI，每帧自己积分出每条弹幕的精确 x 坐标；本仓位置由浏览器 CSS 动画算，纯 TS 引擎拿不到实时 x，只能用速度轨迹推算 + 读一次真实 DOM 矩形兜底。</li>
+        <li><b>② 主动保留的策略口径差异</b>：飞行时长、满轨处理、迟到窗口、归并变宽身后避让等，观感口径与参照不同，记录在 #258 台账，未擅自改观感。</li>
+      </ul>
+    </div>
+  </div>
+</div>
+
+<!-- 坐标系示意 -->
+<div class="section">
+  <h2>核心差异：在飞弹幕的「位置」从哪来</h2>
+  <div class="cols">
+    <div class="card ref">
+      <h3>MyDouyin：每帧持有精确 x</h3>
+      <ul>
+        <li>列表 <span class="muted">bullets[] = { text, lane, x, w, heldBy }</span></li>
+        <li>每帧在 GUI 层积分位移，<b>x 就是当前真实像素位置</b></li>
+        <li>避让 / 换轨直接读真实 x：<span class="muted">o.x ≤ me.x</span> 判定谁在前，再跑 keepsClear 速度预判</li>
+        <li>绘制：GUI compositor 把 sprite 画到 x 处</li>
+      </ul>
+      <div class="stage">
+        <div class="lane" style="top:14px"><span class="num">0</span><span class="bullet" style="left:40%">前排弹幕</span></div>
+        <div class="lane" style="top:44px"><span class="num">1</span><span class="bullet" style="left:62%">后排弹幕</span></div>
+        <div class="lane" style="top:74px"><span class="num">2</span><span class="bullet" style="left:20%">…</span></div>
+        <div class="lane" style="top:104px"><span class="num">3</span><span class="bullet" style="left:78%">…</span></div>
+        <div class="lane" style="top:134px"><span class="num">4</span><span class="bullet" style="left:34%">…</span></div>
+        <div class="arrow" style="top:180px;left:8%">← 向左滚动，x 每帧更新</div>
+      </div>
+    </div>
+    <div class="card ours">
+      <h3>本仓：CSS 动画驱动，x 靠推算</h3>
+      <ul>
+        <li>列表 <span class="muted">active[] = { track, duration, bornAt, widthPx }</span></li>
+        <li>位置由浏览器 <b>CSS animation</b> 从 <span class="muted">left:100%</span> 平移到 0，引擎层读不到实时 x</li>
+        <li>x 只能按 <span class="muted">v = (W + w) / duration</span> 推算；释放换轨时读一次 <span class="muted">getBoundingClientRect()</span> 真实矩形兜底</li>
+        <li>绘制：浏览器合成器上屏</li>
+      </ul>
+      <div class="stage">
+        <div class="lane" style="top:14px"><span class="num">0</span><span class="bullet" style="left:40%">前排弹幕</span></div>
+        <div class="lane" style="top:44px"><span class="num">1</span><span class="bullet hover" style="left:62%">悬停中（暂停）</span></div>
+        <div class="lane" style="top:74px"><span class="num">2</span><span class="bullet" style="left:20%">…</span></div>
+        <div class="lane" style="top:104px"><span class="num">3</span><span class="bullet" style="left:78%">…</span></div>
+        <div class="lane" style="top:134px"><span class="num">4</span><span class="bullet" style="left:34%">…</span></div>
+        <div class="arrow" style="top:180px;left:8%">← 动画帧由浏览器合成，引擎只存轨道 / 时长 / 起飞时刻</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 换轨流程 -->
+<div class="section">
+  <h2>释放悬停 · 就近换轨判定流程</h2>
+  <div class="flow">
+    <div class="card ref">
+      <h3>MyDouyin　holdUnder → fliesClear</h3>
+      <div class="step"><b>1.</b> 释放 held 弹幕，先对原轨跑 fliesClear</div>
+      <div class="arrow-down">↓</div>
+      <div class="step"><b>2.</b> 遍历同轨 other：按 <span class="muted">o.x ≤ me.x</span> 真实位置定前后，各跑一次 keepsClear</div>
+      <div class="arrow-down">↓</div>
+      <div class="step"><b>3.</b> 不清：k=1 下1、k=2 上1、k=3 下2… 交替试轨</div>
+      <div class="arrow-down">↓</div>
+      <div class="step"><b>4.</b> 候选轨 fliesClear 通过才落轨并写 lane[mk]；都不清则留原轨</div>
+    </div>
+    <div class="card ours">
+      <h3>本仓　releaseHover → trackClear</h3>
+      <div class="step"><b>1.</b> 释放 held 弹幕，先对原轨跑 trackClear</div>
+      <div class="arrow-down">↓</div>
+      <div class="step"><b>2.</b> 同轨 other：① <b>rectConflict</b> 实时 DOM 矩形硬门槛；② trajectoryClear 双向 keepsClear 轨迹预判</div>
+      <div class="arrow-down">↓</div>
+      <div class="step"><b>3.</b> 不清：k=1 下1、k=2 上1… 交替试轨（顺序一致）</div>
+      <div class="arrow-down">↓</div>
+      <div class="step"><b>4.</b> 候选轨两道都过才落轨并刷新 laneTail；都不清则留原轨</div>
+    </div>
+  </div>
+  <div class="note">
+    <b>之前重叠 bug 的由来：</b>旧版换轨只复用了「新弹幕入场」的 keepsClear 速度模型——它只判断前车有没有让出右边缘，<b>没算两条都已经在屏幕中段的弹幕当前水平间距</b>，于是中段相贴也被误判成「轨道清爽」，换过去就压在一起。本次修复补上实时矩形作硬门槛（即流程第 2 步 ①）。<b>这不是 z-index 残留</b>：基础条目无 z-index，z-index:10 只挂在 <span class="muted">.hovered</span> 复合类上，释放移除该类即回 auto，真机实测全部 auto。
+  </div>
+</div>
+
+<!-- 对齐清单 -->
+<div class="section">
+  <h2>已对齐明细 <span class="tag green">逐项核对过</span></h2>
+  <div class="checklist">
+    <div>轨道数 7（dmLanes=7）</div>
+    <div>轨高 30px（dmLaneH=30）</div>
+    <div>顶部偏移 14px（dmTop=14）</div>
+    <div>同轨间距 24px（dmGap=24）</div>
+    <div>字号 18px / 粗体 700</div>
+    <div>相同文本归一化折叠 ×N</div>
+    <div>归并时间窗：头部到中点前</div>
+    <div>徽章阈值 &lt;10 / 10~49 / ≥50</div>
+    <div>cool 深棕字 #5a3300，warm/hot 白字</div>
+    <div>角标 × 0.62em / 数字 0.84em 斜体</div>
+    <div>悬停暂停 + 置顶 + 事件锁定</div>
+    <div>释放就近上下交替换轨</div>
+    <div>双向「更快会不会追上」预判</div>
+    <div>seek 跳变超 2.5s 重建在飞列表</div>
+  </div>
+</div>
+
+<!-- 差异表 -->
+<div class="section">
+  <h2>差异明细 <span class="tag yellow">平台限制</span> <span class="tag red">策略口径</span></h2>
+  <table>
+    <thead>
+      <tr><th>项目</th><th>MyDouyin 参照</th><th>本仓当前</th><th>性质</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td class="item">在飞位置来源</td>
+        <td>每帧积分出精确 x，避让直接用真实 x</td>
+        <td>CSS 动画驱动，引擎按速度推算；释放时读一次 DOM 矩形兜底</td>
+        <td><span class="kind limit">平台限制</span></td>
+      </tr>
+      <tr>
+        <td class="item">飞行时长</td>
+        <td>固定 8s；宽弹幕自动飞得更快</td>
+        <td>6.5~10s 随字数收敛</td>
+        <td><span class="kind strategy">策略差异</span></td>
+      </tr>
+      <tr>
+        <td class="item">满轨处理</td>
+        <td>7 轨全满则丢弃溢出；自己发言兜底挤最空轨</td>
+        <td>全满时兜底挤最空轨</td>
+        <td><span class="kind strategy">策略差异</span></td>
+      </tr>
+      <tr>
+        <td class="item">迟到弹幕</td>
+        <td>整条 flightDur + linger 窗口内补推</td>
+        <td>1500ms 窗口 + 单帧最多 4 条上限</td>
+        <td><span class="kind strategy">策略差异</span></td>
+      </tr>
+      <tr>
+        <td class="item">归并胶囊变宽</td>
+        <td>变宽后复查身后弹幕 keepsClear</td>
+        <td>未复查身后避让</td>
+        <td><span class="kind strategy">策略差异</span></td>
+      </tr>
+      <tr>
+        <td class="item">弹幕颜色</td>
+        <td>有 color 字段，可上彩色弹幕</td>
+        <td>上游接口无颜色字段，统一白色</td>
+        <td><span class="kind limit">接口限制</span></td>
+      </tr>
+      <tr>
+        <td class="item">顶 / 底固定弹幕</td>
+        <td>支持 topPin / botPin 置顶贴底</td>
+        <td>未实现（红果短视频场景不涉及）</td>
+        <td><span class="kind cut">功能裁剪</span></td>
+      </tr>
+      <tr>
+        <td class="item">样式可调设置</td>
+        <td>字号 / 速度 / 透明度 / 描边档位可调</td>
+        <td>无设置入口，常量固定</td>
+        <td><span class="kind cut">功能裁剪</span></td>
+      </tr>
+      <tr>
+        <td class="item">敏感词 / 自己发言高亮</td>
+        <td>支持屏蔽词与本人发言高亮</td>
+        <td>未实现</td>
+        <td><span class="kind cut">功能裁剪</span></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+</body>
+</html>

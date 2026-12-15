@@ -1363,7 +1363,7 @@ onBeforeUnmount(() => {
             v-if="isFullscreen"
             class="hud-btn"
             title="退出全屏 (Esc)"
-            @click="toggleFullscreen"
+            @click.stop="toggleFullscreen"
           >
             <Minimize :size="17" />
           </button>
@@ -1742,6 +1742,14 @@ onBeforeUnmount(() => {
 .hud-top.visible,
 .hud-bottom.visible {
   opacity: 1;
+}
+
+.hud-bottom.visible {
+  pointer-events: auto;
+}
+
+/* 顶部 HUD 的渐变背景/标题不拦截鼠标，让顶部弹幕可悬停；仅其按钮可点 */
+.hud-top .hud-btn {
   pointer-events: auto;
 }
 

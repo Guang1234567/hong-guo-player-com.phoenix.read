@@ -9,7 +9,7 @@
 // 外部 AbortSignal 透传，本地超时抛带名字的错误，交给 Policy / Engine 重试链区分对待。
 
 import { toMediaUrl } from '@/api/client'
-import type { VffMseGlobalPlayResult } from './types'
+import type { VffMseGlobalInitResult, VffMseGlobalPlayResult } from './types'
 
 const INIT_TIMEOUT_MS = 8000
 const PLAY_TIMEOUT_MS = 12000
@@ -45,6 +45,14 @@ async function fetchWithTimeout(
   }
 }
 
+/** 读秒头；缺失/非法返回 -1。 */
+function readSecHeader(resp: Response, name: string): number {
+  const raw = resp.headers.get(name)
+  if (raw === null) return -1
+  const v = Number.parseFloat(raw)
+  return Number.isFinite(v) && v >= 0 ? v : -1
+}
+
 /** 传输层实例：绑定一条流的 base URL 与中止信号。 */
 export class VffMseGlobalTransport {
   private readonly base: string
@@ -56,11 +64,12 @@ export class VffMseGlobalTransport {
     this.base = toMediaUrl(baseURL)
   }
 
-  /** 取 fMP4 初始化段（ftyp+moov）。 */
-  async fetchInit(): Promise<Uint8Array> {
+  /** 取 fMP4 初始化段（ftyp+moov），附带整集标称时长秒（X-Duration-Sec）。 */
+  async fetchInit(): Promise<VffMseGlobalInitResult> {
     const resp = await fetchWithTimeout(`${this.base}/global_init`, this.signal, INIT_TIMEOUT_MS)
     if (!resp.ok) throw new Error(`vffmse-sg init HTTP ${resp.status}`)
-    return new Uint8Array(await resp.arrayBuffer())
+    const bytes = new Uint8Array(await resp.arrayBuffer())
+    return { bytes, durationSec: readSecHeader(resp, 'X-Duration-Sec') }
   }
 
   /**

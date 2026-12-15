@@ -6,6 +6,13 @@
 // 双轴口径：喂库入参 / 续片锚点走呈现轴 PTS（刻度无损回传；秒值仅给 currentTime、buffered
 // 同轴水位比较）；分片起点回传走解码轴 DTS，仅用于 MSE timestampOffset 对齐 tfdt 基准。
 
+/** init 段取数结果（ftyp+moov）。 */
+export interface VffMseOffsetInitResult {
+  bytes: Uint8Array
+  /** 整集标称时长秒（静态表 mvhd/视频轨累计）；<0 未回传，前端回退 video.duration。 */
+  durationSec: number
+}
+
 /**
  * 一片 fMP4 取片结果（offset 拼轴口径，双轴分列）。
  * - segStartDtsSec：本片起点 **DTS 解码轴秒**（首视频包 DTS）；fMP4 单片被 muxer 基准化到

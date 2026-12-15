@@ -70,6 +70,8 @@ export function createVffMseOffsetEngine(ctx: SessionContext, deps: VffMseOffset
     atEnd: false,
     /** 首片媒体帧是否已追加成功；此前浏览器复位 currentTime 派发的 seeking 属起播抖动，不参与 seek 判定。 */
     firstMediaAppended: false,
+    /** 后端静态表回传的整集标称时长秒；<=0 表示未知，currentDuration 回退 video.duration。 */
+    durationSec: 0,
   }
 
   // --- 缓冲 / 定位工具 -----------------------------------------------------
@@ -121,8 +123,9 @@ export function createVffMseOffsetEngine(ctx: SessionContext, deps: VffMseOffset
     return buffered
   }
 
-  /** 整集时长：优先 MSE 从 moov 派生的 video.duration；未知返回 0。 */
+  /** 整集时长：优先后端静态表回传的标称秒；其次 MSE 从 moov 派生的 video.duration；未知返回 0。 */
   function currentDuration(): number {
+    if (state.durationSec > 0) return state.durationSec
     const d = ctx.video.duration
     return Number.isFinite(d) && d > 0 ? d : 0
   }
@@ -474,8 +477,19 @@ export function createVffMseOffsetEngine(ctx: SessionContext, deps: VffMseOffset
     })
 
     const init = await transport.fetchInit()
-    await ctx.appendBytes(state.sb, init)
+    await ctx.appendBytes(state.sb, init.bytes)
     if (ctx.destroyed) return
+
+    // empty_moov 的 init 段不带标称时长，浏览器派生不出 video.duration；用后端静态表
+    // 回传的整集秒赋值 MediaSource.duration，供进度/续播钳制与 shouldEnded 判定。
+    if (init.durationSec > 0) {
+      state.durationSec = init.durationSec
+      try {
+        ms.duration = init.durationSec
+      } catch {
+        /* ignore */
+      }
+    }
 
     const dur = currentDuration()
     const startAt = startSeconds > 1 && (dur <= 0 || startSeconds < dur - 2) ? startSeconds : 0
@@ -520,6 +534,7 @@ export function createVffMseOffsetEngine(ctx: SessionContext, deps: VffMseOffset
     state.nextKeyPts = -1
     state.nextKeyPtsTick = -1
     state.atEnd = false
+    state.durationSec = 0
   }
 
   const onTimeUpdateBound = () => schedulePump()

@@ -1,7 +1,6 @@
 package vffmse
 
 import (
-	"context"
 	"strconv"
 	"unsafe"
 
@@ -229,17 +228,6 @@ func FeedPlaySegment(
 			lib.PacketUnref(dem.Pkt())
 		}
 	}
-}
-
-// lookupTable 取静态样本表并在呈现轴 PTS 目标秒附近定位关键帧，仅作落点核对 / 探针日志，
-// 不决定喂库 seek 入参；无表 / 不可定位返回 ok=false。
-func (m *Manager) lookupTable(ctx context.Context, src Source, targetPtsSec float64) (hit frameAnchor, next *frameAnchor, ok bool) {
-	parsed, err := m.parsedTable(ctx, src)
-	if err != nil || parsed == nil {
-		return hit, nil, false
-	}
-	h, n, good := locateKeyFrame(parsed, targetPtsSec)
-	return h, n, good
 }
 
 // streamTimeBase 取输入第 idx 条流的时间基（num/den）；流缺失返回 1/1 兜底。

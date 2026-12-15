@@ -10,7 +10,7 @@
 // 名字的错误，交给 Policy / Engine 的重试链区分对待。
 
 import { toMediaUrl } from '@/api/client'
-import type { VffMseOffsetPlayResult } from './types'
+import type { VffMseOffsetInitResult, VffMseOffsetPlayResult } from './types'
 
 const INIT_TIMEOUT_MS = 8000
 const PLAY_TIMEOUT_MS = 12000
@@ -46,6 +46,14 @@ async function fetchWithTimeout(
   }
 }
 
+/** 读秒头；缺失/非法返回 -1。 */
+function readSecHeader(resp: Response, name: string): number {
+  const raw = resp.headers.get(name)
+  if (raw === null) return -1
+  const v = Number.parseFloat(raw)
+  return Number.isFinite(v) && v >= 0 ? v : -1
+}
+
 /** 传输层实例：绑定一条流的 base URL 与中止信号。 */
 export class VffMseOffsetTransport {
   private readonly base: string
@@ -57,11 +65,12 @@ export class VffMseOffsetTransport {
     this.base = toMediaUrl(baseURL)
   }
 
-  /** 取 fMP4 初始化段（ftyp+moov）。 */
-  async fetchInit(): Promise<Uint8Array> {
+  /** 取 fMP4 初始化段（ftyp+moov），附带整集标称时长秒（X-Duration-Sec）。 */
+  async fetchInit(): Promise<VffMseOffsetInitResult> {
     const resp = await fetchWithTimeout(`${this.base}/init`, this.signal, INIT_TIMEOUT_MS)
     if (!resp.ok) throw new Error(`vffmse-so init HTTP ${resp.status}`)
-    return new Uint8Array(await resp.arrayBuffer())
+    const bytes = new Uint8Array(await resp.arrayBuffer())
+    return { bytes, durationSec: readSecHeader(resp, 'X-Duration-Sec') }
   }
 
   /**

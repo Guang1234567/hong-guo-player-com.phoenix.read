@@ -53,6 +53,14 @@ func (m *Manager) ServeInit(w http.ResponseWriter, r *http.Request, src vffmse.S
 	}
 	w.Header().Set("Content-Type", "video/mp4")
 	w.Header().Set("Cache-Control", "private, max-age=1800")
+	// 整集时长：静态样本表标称秒，供前端 MediaSource .duration 赋值；取表失败不阻断 init。
+	if pt, perr := m.base.ParsedTable(r.Context(), src); perr != nil {
+		m.base.Backend().Logf("vffmse-so init duration table episode=%s: %v", src.EpisodeID, perr)
+	} else if pt != nil && pt.DurationSec > 0 {
+		m.base.Backend().Logf("vffmse-so init duration episode=%s sec=%.2f vSamples=%d",
+			src.EpisodeID, pt.DurationSec, len(pt.VideoTrack.Samples))
+		w.Header().Set("X-Duration-Sec", strconv.FormatFloat(pt.DurationSec, 'f', 3, 64))
+	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	_, _ = w.Write(data)
 	m.base.Backend().Logf("vffmse-so init episode=%s bytes=%d", src.EpisodeID, len(data))

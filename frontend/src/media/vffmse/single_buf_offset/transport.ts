@@ -1,15 +1,16 @@
-// Transport 层：只负责按 URL 取字节，不含选片 / 淘汰 / 重试等决策。
+// 单 SB offset（旧通路）Transport 层：只负责按 URL 取字节，不含选片 / 淘汰 / 重试等决策。
 //
-// 两通路对齐后端 vffmse（形态乙，按需 seek，不预切段）：
+// 对齐后端 single_buf_offset 出口（按需 seek，不预切段）：
 //   {base}/init                           fMP4 初始化段（ftyp+moov）
 //   {base}/play?seek_tick=<刻度>           续片锚点：上一片边界关键帧 PTS 原始刻度，无损喂库
 //   {base}/play?seek_pts=<秒>              起播/拖拽：呈现轴 PTS 目标秒，后端换算刻度
 //
-// 裸 TCP 基址拼址复用 client.toMediaUrl；外部 AbortSignal（seek / 销毁）透传，
-// 本地超时抛带名字的错误，交给 Policy / Engine 的重试链区分对待。
+// 本通路分片片内归零，需解析回传的起点 DTS 解码轴秒交 Engine 设 timestampOffset 拼轴。
+// 裸 TCP 基址拼址复用 client.toMediaUrl；外部 AbortSignal（seek / 销毁）透传，本地超时抛带
+// 名字的错误，交给 Policy / Engine 的重试链区分对待。
 
 import { toMediaUrl } from '@/api/client'
-import type { VffMsePlayResult } from './types'
+import type { VffMseOffsetPlayResult } from './types'
 
 const INIT_TIMEOUT_MS = 8000
 const PLAY_TIMEOUT_MS = 12000
@@ -37,7 +38,7 @@ async function fetchWithTimeout(
     external.removeEventListener('abort', onExternalAbort)
     if (external.aborted) throw e
     if (ctrl.signal.aborted) {
-      const err = new Error(`vffmse request timeout after ${ms}ms: ${url}`)
+      const err = new Error(`vffmse-so request timeout after ${ms}ms: ${url}`)
       err.name = 'VffMseTimeoutError'
       throw err
     }
@@ -46,7 +47,7 @@ async function fetchWithTimeout(
 }
 
 /** 传输层实例：绑定一条流的 base URL 与中止信号。 */
-export class VffMseTransport {
+export class VffMseOffsetTransport {
   private readonly base: string
 
   constructor(
@@ -59,7 +60,7 @@ export class VffMseTransport {
   /** 取 fMP4 初始化段（ftyp+moov）。 */
   async fetchInit(): Promise<Uint8Array> {
     const resp = await fetchWithTimeout(`${this.base}/init`, this.signal, INIT_TIMEOUT_MS)
-    if (!resp.ok) throw new Error(`vffmse init HTTP ${resp.status}`)
+    if (!resp.ok) throw new Error(`vffmse-so init HTTP ${resp.status}`)
     return new Uint8Array(await resp.arrayBuffer())
   }
 
@@ -67,7 +68,7 @@ export class VffMseTransport {
    * 取一片 moof+mdat。target.tick 为上一片 boundary 关键帧 PTS 原始刻度（≥0 时无损回传
    * seek_tick 喂库）；否则用 target.ptsSec 呈现秒（起播/拖拽），后端换算刻度。
    */
-  async fetchPlay(target: { ptsSec: number; tick: number }): Promise<VffMsePlayResult> {
+  async fetchPlay(target: { ptsSec: number; tick: number }): Promise<VffMseOffsetPlayResult> {
     const tick = Number.isFinite(target.tick) && target.tick >= 0 ? Math.floor(target.tick) : -1
     const sec = Number.isFinite(target.ptsSec) && target.ptsSec > 0 ? target.ptsSec : 0
     const query = tick >= 0 ? `seek_tick=${tick}` : `seek_pts=${encodeURIComponent(sec)}`
@@ -76,7 +77,7 @@ export class VffMseTransport {
       this.signal,
       PLAY_TIMEOUT_MS,
     )
-    if (!resp.ok) throw new Error(`vffmse play @${sec.toFixed(2)}s HTTP ${resp.status}`)
+    if (!resp.ok) throw new Error(`vffmse-so play @${sec.toFixed(2)}s HTTP ${resp.status}`)
     const bytes = new Uint8Array(await resp.arrayBuffer())
     // 本片起点 DTS 解码轴秒（后端 X-Seg-Start-Dts-Sec）：喂 timestampOffset 对齐 tfdt 基准；
     // 缺失/非法记 -1。

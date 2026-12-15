@@ -78,7 +78,7 @@ func (s *Service) ServeVffMseInit(w http.ResponseWriter, r *http.Request, token 
 	if entry == nil {
 		return
 	}
-	s.vffmse.ServeInit(w, r, toVffMseSource(entry))
+	s.vffSingleOffset.ServeInit(w, r, toVffMseSource(entry))
 }
 
 // ServeVffMsePlay vffmse 按需播放入口。喂库契约为呈现轴 PTS（对齐 mpv demux_seek_lavf
@@ -105,7 +105,7 @@ func (s *Service) ServeVffMsePlay(w http.ResponseWriter, r *http.Request, token 
 			seekTick = v
 		}
 	}
-	s.vffmse.ServePlay(w, r, toVffMseSource(entry), seekPts, seekTick)
+	s.vffSingleOffset.ServePlay(w, r, toVffMseSource(entry), seekPts, seekTick)
 }
 
 // ServeVffMseDualInit 双 sb 路线 init 入口（分轨双块）；准入与旧通路一致。
@@ -114,7 +114,7 @@ func (s *Service) ServeVffMseDualInit(w http.ResponseWriter, r *http.Request, to
 	if entry == nil {
 		return
 	}
-	s.vffmse.ServeDualInit(w, r, toVffMseSource(entry))
+	s.vffDualOffset.ServeDualInit(w, r, toVffMseSource(entry))
 }
 
 // ServeVffMseDualPlay 双 sb 路线 play 入口（分轨双块）；seek 入参口径与旧通路一致：
@@ -136,7 +136,7 @@ func (s *Service) ServeVffMseDualPlay(w http.ResponseWriter, r *http.Request, to
 			seekTick = v
 		}
 	}
-	s.vffmse.ServeDualPlay(w, r, toVffMseSource(entry), seekPts, seekTick)
+	s.vffDualOffset.ServeDualPlay(w, r, toVffMseSource(entry), seekPts, seekTick)
 }
 
 // parseVffMseGlobalSeek 解析 global 通路 play 请求的 seek_pts / seek_tick，口径与旧通路一致。

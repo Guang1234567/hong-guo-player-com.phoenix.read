@@ -1,19 +1,20 @@
-// Engine 层：vffmse dual 的 MSE 编排（双 SourceBuffer：videoSb / audioSb）。
+// Engine 层：双 SB offset（旧通路）的 MSE 编排（双 SourceBuffer：videoSb / audioSb）。
 //
-// 与旧混装单 sb 引擎并存（节奏 2 并行）。后端 dual 出口把视频、音频封装成两个独立
-// fMP4，本引擎各建一条 SourceBuffer 分别追加；音视频按各自完整 PTS 喂入，A/V 对齐交
-// 还浏览器解码器时钟（mpv 式同步），不在泵侧按视频水位裁音频。
+// 与全局轴双 SB 编排一致：后端 dual 出口把视频、音频封装成两个独立 fMP4，本引擎各建一条
+// SourceBuffer 分别追加；音视频按各自完整 PTS 喂入，A/V 对齐交还浏览器解码器时钟（mpv 式
+// 同步），不在泵侧按视频水位裁音频。唯一差异是时间轴口径：各轨分片基准化到片内近 0，
+// append 前按回传各轨起点 DTS 解码轴秒设对应 sb 的 timestampOffset 拼回全局解码位置。
 //
 // 预取、淘汰窗口、重试退避、EoS 判定委托 Policy（可插拔），取字节委托 Transport。
 // 共享上下文（事件桥 / 音量 / 倍速 / 快照续播 / appendBytes 等待 updateend）复用
 // playerSession 的 createSessionContext，Engine 只补私有编排。
 
-import type { SessionContext } from '../playerSession'
-import { waitUpdateEnd } from '../playerSession'
-import { MseSessionUnsupportedError } from '../playerSource'
-import { VffMseDualTransport } from './transport_dual'
-import { MpvDemuxPolicy } from './mpvPolicy'
-import type { DemuxPolicy } from './policy'
+import type { SessionContext } from '../../playerSession'
+import { waitUpdateEnd } from '../../playerSession'
+import { MseSessionUnsupportedError } from '../../playerSource'
+import { VffMseDualOffsetTransport } from './transport'
+import { MpvDemuxPolicy } from '../mpvPolicy'
+import type { DemuxPolicy } from '../policy'
 
 /** 视频轨 mime：HEVC / H.264 兜底。 */
 function pickVideoMime(msCtor: typeof MediaSource, codec: string): string {
@@ -47,12 +48,12 @@ function pickAudioMime(msCtor: typeof MediaSource): string {
   return ''
 }
 
-export interface VffMseDualEngineDeps {
+export interface VffMseDualOffsetEngineDeps {
   policy?: DemuxPolicy
 }
 
-/** 创建 vffmse dual 引擎适配器；policy 缺省用 MpvDemuxPolicy。 */
-export function createVffMseDualEngine(ctx: SessionContext, deps: VffMseDualEngineDeps = {}) {
+/** 创建双 SB offset 引擎适配器；policy 缺省用 MpvDemuxPolicy。 */
+export function createVffMseDualOffsetEngine(ctx: SessionContext, deps: VffMseDualOffsetEngineDeps = {}) {
   const policy = deps.policy ?? new MpvDemuxPolicy()
 
   const state = {
@@ -60,7 +61,7 @@ export function createVffMseDualEngine(ctx: SessionContext, deps: VffMseDualEngi
     objectUrl: '',
     videoSb: null as SourceBuffer | null,
     audioSb: null as SourceBuffer | null,
-    transport: null as VffMseDualTransport | null,
+    transport: null as VffMseDualOffsetTransport | null,
     transportDirty: false,
     inFlight: false,
     pendingSeekSec: 0,
@@ -239,9 +240,9 @@ export function createVffMseDualEngine(ctx: SessionContext, deps: VffMseDualEngi
 
   // --- 取片 / 追加 ----------------------------------------------------------
 
-  function ensureTransport(): VffMseDualTransport {
+  function ensureTransport(): VffMseDualOffsetTransport {
     if (!state.transport || state.transportDirty) {
-      state.transport = new VffMseDualTransport(ctx.stream.vffmse_url ?? '', ctx.signal)
+      state.transport = new VffMseDualOffsetTransport(ctx.stream.vffmse_url ?? '', ctx.signal)
       state.transportDirty = false
     }
     return state.transport
@@ -287,7 +288,7 @@ export function createVffMseDualEngine(ctx: SessionContext, deps: VffMseDualEngi
       state.nextKeyPtsTick = result.nextKeyPtsTick
       state.atEnd = result.nextKeyPtsSec < 0
       console.log(
-        `[vffmse-dual-append] pts=${targetSec.toFixed(2)} tick=${tick} vStartDts=${result.videoStartDtsSec.toFixed(2)} aStartDts=${result.audioStartDtsSec.toFixed(2)} vBytes=${result.video.byteLength} aBytes=${result.audio?.byteLength ?? 0} nextKeyPts=${result.nextKeyPtsSec.toFixed(2)} nextTick=${result.nextKeyPtsTick}`,
+        `[vffmse-do-append] pts=${targetSec.toFixed(2)} tick=${tick} vStartDts=${result.videoStartDtsSec.toFixed(2)} aStartDts=${result.audioStartDtsSec.toFixed(2)} vBytes=${result.video.byteLength} aBytes=${result.audio?.byteLength ?? 0} nextKeyPts=${result.nextKeyPtsSec.toFixed(2)} nextTick=${result.nextKeyPtsTick}`,
       )
       maybeApplyPendingSeek()
     } finally {
@@ -498,7 +499,7 @@ export function createVffMseDualEngine(ctx: SessionContext, deps: VffMseDualEngi
   // --- 生命周期 ------------------------------------------------------------
 
   async function start(startSeconds = 0): Promise<void> {
-    const transport = new VffMseDualTransport(ctx.stream.vffmse_url ?? '', ctx.signal)
+    const transport = new VffMseDualOffsetTransport(ctx.stream.vffmse_url ?? '', ctx.signal)
     state.transport = transport
 
     const ms = new MediaSource()
@@ -514,7 +515,7 @@ export function createVffMseDualEngine(ctx: SessionContext, deps: VffMseDualEngi
     state.videoSb = ms.addSourceBuffer(videoMime)
     state.videoSb.addEventListener('error', () => {
       const e = ctx.video.error
-      console.log(`[vffmse-dual-sb-error] video SourceBuffer error; videoError=${e ? `${e.code}:${e.message}` : 'null'}`)
+      console.log(`[vffmse-do-sb-error] video SourceBuffer error; videoError=${e ? `${e.code}:${e.message}` : 'null'}`)
     })
 
     // 双轨 init：先拉双块。
@@ -529,7 +530,7 @@ export function createVffMseDualEngine(ctx: SessionContext, deps: VffMseDualEngi
       state.audioSb = ms.addSourceBuffer(audioMime)
       state.audioSb.addEventListener('error', () => {
         const e = ctx.video.error
-        console.log(`[vffmse-dual-sb-error] audio SourceBuffer error; videoError=${e ? `${e.code}:${e.message}` : 'null'}`)
+        console.log(`[vffmse-do-sb-error] audio SourceBuffer error; videoError=${e ? `${e.code}:${e.message}` : 'null'}`)
       })
     }
 

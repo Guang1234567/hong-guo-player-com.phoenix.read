@@ -1,16 +1,17 @@
-// dual 传输层：只负责按 URL 取双块字节，不含选片 / 淘汰 / 重试等决策。
+// 双 SB offset（旧通路）传输层：只负责按 URL 取双块字节，不含选片 / 淘汰 / 重试等决策。
 //
-// 对齐后端 vffmse dual 出口（形态乙，按需 seek，不预切段）：
+// 对齐后端 dual_buf_offset 出口（按需 seek，不预切段）：
 //   {base}/dual_init                          双轨 init（[videoInit][audioInit]）
 //   {base}/dual_play?seek_tick=<刻度>           续片锚点：上一片边界关键帧 PTS 原始刻度，无损喂库
 //   {base}/dual_play?seek_pts=<秒>              起播/拖拽：呈现轴 PTS 目标秒，后端换算刻度
 //
 // body 布局 [视频块][音频块]；各轨字节长度走 X-Video-Bytes / X-Audio-Bytes，前端按长度
-// 切分。裸 TCP 基址拼址复用 client.toMediaUrl；外部 AbortSignal 透传，本地超时抛带
-// 名字的错误，交给 Policy / Engine 的重试链区分对待。
+// 切分。本通路分片片内归零，需解析各轨起点 DTS 解码轴秒交 Engine 设对应 sb offset 拼轴。
+// 裸 TCP 基址拼址复用 client.toMediaUrl；外部 AbortSignal 透传，本地超时抛带名字的错误，
+// 交给 Policy / Engine 的重试链区分对待。
 
 import { toMediaUrl } from '@/api/client'
-import type { VffMseDualInitResult, VffMseDualPlayResult } from './types_dual'
+import type { VffMseDualOffsetInitResult, VffMseDualOffsetPlayResult } from './types'
 
 const INIT_TIMEOUT_MS = 8000
 const PLAY_TIMEOUT_MS = 12000
@@ -38,7 +39,7 @@ async function fetchWithTimeout(
     external.removeEventListener('abort', onExternalAbort)
     if (external.aborted) throw e
     if (ctrl.signal.aborted) {
-      const err = new Error(`vffmse dual request timeout after ${ms}ms: ${url}`)
+      const err = new Error(`vffmse-do request timeout after ${ms}ms: ${url}`)
       err.name = 'VffMseTimeoutError'
       throw err
     }
@@ -63,7 +64,7 @@ function readSecHeader(resp: Response, name: string): number {
 }
 
 /** 传输层实例：绑定一条流的 base URL 与中止信号。 */
-export class VffMseDualTransport {
+export class VffMseDualOffsetTransport {
   private readonly base: string
 
   constructor(
@@ -74,9 +75,9 @@ export class VffMseDualTransport {
   }
 
   /** 取双轨 init 段（[videoInit][audioInit]）。 */
-  async fetchDualInit(): Promise<VffMseDualInitResult> {
+  async fetchDualInit(): Promise<VffMseDualOffsetInitResult> {
     const resp = await fetchWithTimeout(`${this.base}/dual_init`, this.signal, INIT_TIMEOUT_MS)
-    if (!resp.ok) throw new Error(`vffmse dual init HTTP ${resp.status}`)
+    if (!resp.ok) throw new Error(`vffmse-do init HTTP ${resp.status}`)
     const body = new Uint8Array(await resp.arrayBuffer())
     const vBytes = readBytesHeader(resp, 'X-Video-Bytes')
     const aBytes = readBytesHeader(resp, 'X-Audio-Bytes')
@@ -90,7 +91,7 @@ export class VffMseDualTransport {
    * 取一片双轨 moof+mdat。target.tick 为上一片 boundary 关键帧 PTS 原始刻度（≥0 时无损
    * 回传 seek_tick 喂库）；否则用 target.ptsSec 呈现秒（起播/拖拽），后端换算刻度。
    */
-  async fetchDualPlay(target: { ptsSec: number; tick: number }): Promise<VffMseDualPlayResult> {
+  async fetchDualPlay(target: { ptsSec: number; tick: number }): Promise<VffMseDualOffsetPlayResult> {
     const tick = Number.isFinite(target.tick) && target.tick >= 0 ? Math.floor(target.tick) : -1
     const sec = Number.isFinite(target.ptsSec) && target.ptsSec > 0 ? target.ptsSec : 0
     const query = tick >= 0 ? `seek_tick=${tick}` : `seek_pts=${encodeURIComponent(sec)}`
@@ -99,7 +100,7 @@ export class VffMseDualTransport {
       this.signal,
       PLAY_TIMEOUT_MS,
     )
-    if (!resp.ok) throw new Error(`vffmse dual play @${sec.toFixed(2)}s HTTP ${resp.status}`)
+    if (!resp.ok) throw new Error(`vffmse-do play @${sec.toFixed(2)}s HTTP ${resp.status}`)
     const body = new Uint8Array(await resp.arrayBuffer())
 
     const vBytes = readBytesHeader(resp, 'X-Video-Bytes')

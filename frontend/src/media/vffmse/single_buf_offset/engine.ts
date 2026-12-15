@@ -1,19 +1,19 @@
-// Engine 层：vffmse 的 MSE 编排。
+// Engine 层：单 SB offset（旧通路）的 MSE 编排。
 //
-// 形态乙（对齐 mpv demux）：后端不预切段、不出段清单。Engine 持有 MediaSource /
-// 合并 SourceBuffer / 取片泵 / seek 重建 / 缓冲淘汰 / EoS 生命周期；预取、淘汰窗口、
-// 重试退避、EoS 判定全部委托给 Policy（可插拔），取字节委托 Transport。不复用旧
-// proxyMse 的双轨编排，音频内嵌在同一片 fMP4，只用一条合并 SB。
+// 编排与全局轴通路一致：MediaSource / 合并 SourceBuffer / 取片泵 / seek 重建 / 缓冲淘汰 /
+// EoS 生命周期；预取、淘汰窗口、重试退避、EoS 判定委托 Policy，取字节委托 Transport。
+// 唯一差异是时间轴口径：分片被后端基准化到片内近 0，append 前按回传起点 DTS 解码轴秒设
+// SourceBuffer.timestampOffset 拼回全局解码位置（片内首包微小相对偏移由解码器容错）。
 //
 // 共享上下文（事件桥 / 音量 / 倍速 / 快照续播 / appendBytes 等待 updateend）复用
 // playerSession 的 createSessionContext，Engine 只补私有编排。
 
-import type { SessionContext } from '../playerSession'
-import { waitUpdateEnd } from '../playerSession'
-import { MseSessionUnsupportedError } from '../playerSource'
-import { VffMseTransport } from './transport'
-import { MpvDemuxPolicy } from './mpvPolicy'
-import type { DemuxPolicy } from './policy'
+import type { SessionContext } from '../../playerSession'
+import { waitUpdateEnd } from '../../playerSession'
+import { MseSessionUnsupportedError } from '../../playerSource'
+import { VffMseOffsetTransport } from './transport'
+import { MpvDemuxPolicy } from '../mpvPolicy'
+import type { DemuxPolicy } from '../policy'
 
 /** 合并 SB mime：视频编码 + AAC 音频；与后端同片封装对齐。 */
 function pickCombinedMime(msCtor: typeof MediaSource, codec: string): string {
@@ -41,19 +41,19 @@ function pickCombinedMime(msCtor: typeof MediaSource, codec: string): string {
   return ''
 }
 
-export interface VffMseEngineDeps {
+export interface VffMseOffsetEngineDeps {
   policy?: DemuxPolicy
 }
 
-/** 创建 vffmse 引擎适配器；policy 缺省用 MpvDemuxPolicy。 */
-export function createVffMseEngine(ctx: SessionContext, deps: VffMseEngineDeps = {}) {
+/** 创建单 SB offset 引擎适配器；policy 缺省用 MpvDemuxPolicy。 */
+export function createVffMseOffsetEngine(ctx: SessionContext, deps: VffMseOffsetEngineDeps = {}) {
   const policy = deps.policy ?? new MpvDemuxPolicy()
 
   const state = {
     mediaSource: null as MediaSource | null,
     objectUrl: '',
     sb: null as SourceBuffer | null,
-    transport: null as VffMseTransport | null,
+    transport: null as VffMseOffsetTransport | null,
     transportDirty: false,
     inFlight: false,
     pendingSeekSec: 0,
@@ -207,9 +207,9 @@ export function createVffMseEngine(ctx: SessionContext, deps: VffMseEngineDeps =
 
   // --- 取片 / 追加 ----------------------------------------------------------
 
-  function ensureTransport(): VffMseTransport {
+  function ensureTransport(): VffMseOffsetTransport {
     if (!state.transport || state.transportDirty) {
-      state.transport = new VffMseTransport(ctx.stream.vffmse_url ?? '', ctx.signal)
+      state.transport = new VffMseOffsetTransport(ctx.stream.vffmse_url ?? '', ctx.signal)
       state.transportDirty = false
     }
     return state.transport
@@ -240,7 +240,7 @@ export function createVffMseEngine(ctx: SessionContext, deps: VffMseEngineDeps =
       state.nextKeyPts = result.nextKeyPtsSec
       state.nextKeyPtsTick = result.nextKeyPtsTick
       state.atEnd = result.nextKeyPtsSec < 0
-      console.log(`[vffmse-append] pts=${targetSec.toFixed(2)} tick=${tick} startDts=${result.segStartDtsSec.toFixed(2)} bytes=${result.bytes.byteLength} nextKeyPts=${result.nextKeyPtsSec.toFixed(2)} nextTick=${result.nextKeyPtsTick}`)
+      console.log(`[vffmse-so-append] pts=${targetSec.toFixed(2)} tick=${tick} startDts=${result.segStartDtsSec.toFixed(2)} bytes=${result.bytes.byteLength} nextKeyPts=${result.nextKeyPtsSec.toFixed(2)} nextTick=${result.nextKeyPtsTick}`)
       maybeApplyPendingSeek()
     } finally {
       state.inFlight = false
@@ -454,7 +454,7 @@ export function createVffMseEngine(ctx: SessionContext, deps: VffMseEngineDeps =
   // --- 生命周期 ------------------------------------------------------------
 
   async function start(startSeconds = 0): Promise<void> {
-    const transport = new VffMseTransport(ctx.stream.vffmse_url ?? '', ctx.signal)
+    const transport = new VffMseOffsetTransport(ctx.stream.vffmse_url ?? '', ctx.signal)
     state.transport = transport
 
     const ms = new MediaSource()
@@ -470,7 +470,7 @@ export function createVffMseEngine(ctx: SessionContext, deps: VffMseEngineDeps =
     state.sb = ms.addSourceBuffer(mime)
     state.sb.addEventListener('error', () => {
       const e = ctx.video.error
-      console.log(`[vffmse-sb-error] SourceBuffer error; videoError=${e ? `${e.code}:${e.message}` : 'null'}`)
+      console.log(`[vffmse-so-sb-error] SourceBuffer error; videoError=${e ? `${e.code}:${e.message}` : 'null'}`)
     })
 
     const init = await transport.fetchInit()

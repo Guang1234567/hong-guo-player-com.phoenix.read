@@ -11,7 +11,9 @@ import { prefsStore } from '@/stores/prefs'
 import { runtimeStore } from '@/stores/runtime'
 import { createDirectPlayer, canAttemptDirect } from './directPlayer'
 import { createProxyPlayer, canAttemptProxy } from './proxyMsePlayer'
-import { createVffMsePlayer, createVffMseDualPlayer, canAttemptVffMse } from './vffmse/vffmsePlayer'
+import { canAttemptVffMse } from './vffmse/vffmsePlayer'
+import { createVffMseOffsetPlayer } from './vffmse/single_buf_offset/player'
+import { createVffMseDualOffsetPlayer } from './vffmse/dual_buf_offset/player'
 import { createVffMseGlobalPlayer } from './vffmse/single_buf_global/player'
 import { createVffMseDualGlobalPlayer } from './vffmse/dual_buf_global/player'
 import type { BasePlayerSession, PlayerMode } from './playerSession'
@@ -55,10 +57,10 @@ export function createPlayer(
 ): BasePlayerSession | null {
   const mode = forceMode ?? resolveMode(stream)
   if (mode === 'vffmse' && canAttemptVffMse(stream)) {
-    return createVffMsePlayer(video, stream)
+    return createVffMseOffsetPlayer(video, stream)
   }
   if (mode === 'vffmse-dual' && canAttemptVffMse(stream)) {
-    return createVffMseDualPlayer(video, stream)
+    return createVffMseDualOffsetPlayer(video, stream)
   }
   if (mode === 'vffmse-global' && canAttemptVffMse(stream)) {
     return createVffMseGlobalPlayer(video, stream)

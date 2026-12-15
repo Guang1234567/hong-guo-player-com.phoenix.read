@@ -1,9 +1,9 @@
 import { reactive, watch } from 'vue'
 import type { RemuxRoute } from '@/api/client'
 
+/** 播放模式：后端 remux 直喂路线（vff/vmp4）或前端 MSE 引擎通路。旧 proxy/direct MSE 兜底已移除。 */
 export type PlaybackMode =
-  | 'proxy'
-  | 'direct'
+  | RemuxRoute
   | 'vffmse'
   | 'vffmse-dual'
   | 'vffmse-global'
@@ -30,8 +30,8 @@ const defaults: PlayerPrefs = {
   danmakuEnabled: true,
   autoNext: true,
   preferredDefinition: '',
-  // Default: server-side ffmpeg decrypt -> plaintext stream to <video> (path 1)
-  playbackMode: 'proxy',
+  // 默认纯 Go 后端 remux 直喂（vmp4）；vffmse 系为前端 MSE 引擎通路。
+  playbackMode: 'vmp4',
   // remux 路线：vff（ffmpeg 库）/ vmp4（纯 Go），默认纯 Go。
   remuxRoute: 'vmp4',
 }
@@ -55,14 +55,15 @@ function loadPrefs(): PlayerPrefs {
       preferredDefinition:
         typeof parsed.preferredDefinition === 'string' ? parsed.preferredDefinition : defaults.preferredDefinition,
       playbackMode:
-        parsed.playbackMode === 'direct' ||
+        parsed.playbackMode === 'vff' ||
+        parsed.playbackMode === 'vmp4' ||
         parsed.playbackMode === 'vffmse' ||
         parsed.playbackMode === 'vffmse-dual' ||
         parsed.playbackMode === 'vffmse-global' ||
         parsed.playbackMode === 'vffmse-dual-global' ||
         parsed.playbackMode === 'vffmse-dual-global-go'
           ? parsed.playbackMode
-          : 'proxy',
+          : 'vmp4',
       remuxRoute: parsed.remuxRoute === 'vff' ? 'vff' : 'vmp4',
     }
   } catch {

@@ -20,6 +20,7 @@ import { libraryStore } from '@/stores/history'
 import { prefsStore, type PlaybackMode } from '@/stores/prefs'
 import { runtimeStore } from '@/stores/runtime'
 import SeamlessPlayer from '@/components/SeamlessPlayer.vue'
+import type { PlayerMode } from '@/media/playerSession'
 import DramaCard from '@/components/DramaCard.vue'
 import {
   Bookmark,
@@ -77,7 +78,6 @@ const playbackRate = computed({
 const resumeSeconds = ref(0)
 // 整集重载（切路线 / 清晰度 / 播放模式）前是否暂停：装载新会话时保持暂停；切集时重置。
 const resumePaused = ref(false)
-const playMode = ref<PlaybackMode>(prefsStore.playbackMode)
 
 const playerRef = ref<InstanceType<typeof SeamlessPlayer> | null>(null)
 
@@ -172,9 +172,9 @@ const canSwitchRemux = computed(
 const canVffMse = computed(() => !!activeStream.value?.vffmse_url)
 // vffmse 系四条 MSE 通路：单 sb / 双 sb / 单 sb 全局轴 / 双 sb 全局轴。
 const VFFMSE_MODES: PlaybackMode[] = ['vffmse', 'vffmse-dual', 'vffmse-global', 'vffmse-dual-global', 'vffmse-dual-global-go']
-const isVffMseMode = (m: PlaybackMode): boolean => VFFMSE_MODES.includes(m)
+const isVffMseMode = (m: string): boolean => VFFMSE_MODES.includes(m as PlaybackMode)
 /** 统一下拉取值：MSE/代理引擎模式（PlaybackMode）或后端直喂路线（RemuxRoute）。 */
-type RouteChoice = PlaybackMode | RemuxRoute
+type RouteChoice = PlaybackMode
 // 任意一条可切换路线具备时显示统一路线下拉。
 const canSwitchRoute = computed(() => canSwitchRemux.value || canVffMse.value)
 // 统一下拉当前值：选中 vffmse 系 MSE 模式时取对应模式，否则取直喂 remux 偏好。
@@ -189,7 +189,7 @@ function switchToMse(route: PlaybackMode) {
   if (prefsStore.playbackMode === route) return
   prefsStore.playbackMode = route
   if (playerRef.value && activeStream.value) {
-    playerRef.value.switchEngine(route)
+    playerRef.value.switchEngine(route as PlayerMode)
     return
   }
   if (currentEpisode.value) {
@@ -205,9 +205,9 @@ function switchRoute(route: RouteChoice) {
     switchToMse(route as PlaybackMode)
     return
   }
-  // 从 MSE 切回直喂时复位 MSE 引擎偏好，避免工厂优先选 vffmse 压制直喂。
+  // 从 MSE 切回直喂时复位为直喂路线偏好，避免工厂优先选 vffmse 压制直喂。
   if (isVffMseMode(prefsStore.playbackMode)) {
-    prefsStore.playbackMode = 'proxy'
+    prefsStore.playbackMode = route as RemuxRoute
   }
   switchRemuxRoute(route as RemuxRoute)
 }
@@ -436,22 +436,6 @@ function switchQuality(token: string) {
   selectedToken.value = token
 }
 
-function switchPlaybackMode(mode: PlaybackMode) {
-  if (prefsStore.playbackMode === mode) return
-  prefsStore.playbackMode = mode
-  // 优先在当前流上热切换引擎：旧实例先 dispose 释放资源，再按新引擎重建并保留播放位置。
-  if (playerRef.value && activeStream.value) {
-    playerRef.value.switchEngine(mode)
-    return
-  }
-  // 播放器 / 流尚未就绪：回退到整集重载链路。
-  if (currentEpisode.value) {
-    resumeSeconds.value = playerRef.value?.getCurrentTime() || 0
-    resumePaused.value = playerRef.value?.isPaused() ?? false
-    selectEpisode(currentEpisode.value, true)
-  }
-}
-
 function goPrev() {
   if (hasPrev.value) {
     resumeSeconds.value = 0
@@ -562,7 +546,6 @@ onBeforeUnmount(() => {
             @retry="currentEpisode && selectEpisode(currentEpisode, true)"
             @time-update="onPlayerTimeUpdate"
             @request-preload-next="handlePreloadNext"
-            @mode-change="(m) => (playMode = m)"
           />
 
           <!-- Controls Toolbar under Video -->
@@ -617,20 +600,6 @@ onBeforeUnmount(() => {
                 <option :value="1.25">1.25x</option>
                 <option :value="1.5">1.5x</option>
                 <option :value="2">2.0x</option>
-              </select>
-
-              <!-- 播放模式（后端代理 / 前端直连）切换控件已隐藏：当前统一走 vmp4 流式解码；切换逻辑与偏好保留未删。 -->
-              <select
-                v-if="runtimeStore.ffmpegAvailable !== false"
-                style="display: none"
-                class="ctrl-select"
-                aria-label="播放模式"
-                :value="prefsStore.playbackMode"
-                title="后端代理：ffmpeg 解密后推明文流；前端直连：浏览器本地解密"
-                @change="switchPlaybackMode(($event.target as HTMLSelectElement).value as PlaybackMode)"
-              >
-                <option value="proxy">后端代理</option>
-                <option value="direct">前端直连</option>
               </select>
 
               <button
@@ -714,7 +683,7 @@ onBeforeUnmount(() => {
                   </span>
                   <span v-if="activeStream?.protected" class="meta-icon drm-note">
                     <Lock :size="12" />
-                    {{ playMode === 'direct' ? '前端直连 · 本地解密' : '服务端流式解密' }}
+                    服务端流式解密
                   </span>
                 </div>
               </div>

@@ -17,9 +17,10 @@ export async function initRuntimeStatus() {
     const s = await api.status()
     runtimeStore.value.ffmpegAvailable = s.ffmpeg_available
     setMediaBase(s.media_base)
-    // ffmpeg 不可用且当前偏好后端代理 → 强制回退前端直连。
-    if (!s.ffmpeg_available && prefsStore.playbackMode === 'proxy') {
-      prefsStore.playbackMode = 'direct'
+    // ffmpeg 不可用：vff（ffmpeg 库直喂）不具备条件，回落纯 Go vmp4；不再写旧 direct/proxy。
+    if (!s.ffmpeg_available) {
+      if (prefsStore.remuxRoute === 'vff') prefsStore.remuxRoute = 'vmp4'
+      if (prefsStore.playbackMode === 'vff') prefsStore.playbackMode = 'vmp4'
     }
   } catch {
     runtimeStore.value.ffmpegAvailable = null

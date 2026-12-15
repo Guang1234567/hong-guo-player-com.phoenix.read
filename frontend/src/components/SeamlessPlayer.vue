@@ -1,9 +1,8 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
-import type { Episode, StreamOption, Danmaku } from '@/api/client'
+import type { Episode, StreamOption, Danmaku, RemuxRoute } from '@/api/client'
 import { formatDuration, toMediaUrl, pickRemuxRoute } from '@/api/client'
 import { prefsStore } from '@/stores/prefs'
-import { runtimeStore } from '@/stores/runtime'
 import { createPlayer } from '@/media/playerFactory'
 import type { BasePlayerSession, PlayerMode, PlaybackSnapshot } from '@/media/playerSession'
 import DanmakuLayer from '@/components/DanmakuLayer.vue'
@@ -59,7 +58,7 @@ const emit = defineEmits<{
   (e: 'retry'): void
   (e: 'time-update', sec: number, duration: number): void
   (e: 'request-preload-next'): void
-  (e: 'mode-change', mode: PlayerMode): void
+  (e: 'mode-change', mode: PlayerMode | RemuxRoute): void
 }>()
 
 const stageRef = ref<HTMLElement | null>(null)
@@ -323,9 +322,9 @@ async function loadIntoSlot(
   // 方案 B：虚拟可寻址 MP4，原生 <video>.src 直喂；后端按需回源解密样本，不建 MSE，
   // 浏览器按渐进 MP4 发字节 Range，原生拖动进度条。显式切换引擎时不接管，仍走工厂链路。
   // remux 路线在 vff（ffmpeg 库）/ vmp4（纯 Go）间按偏好选择。
-  // 路线隔离：偏好 vffmse 系四条 MSE 通路（单 sb / 双 sb / 两个全局轴变体）时不被 remux
-  // 直喂接管——都走工厂 MSE 引擎，不满足条件就地报错，不回落到 vff/vmp4 直喂；直喂分支
-  // 只服务 proxy / direct。
+  // 路线隔离：偏好 vffmse 系五条 MSE 通路（单 sb / 双 sb / 两个全局轴变体 + 纯 Go 全局轴）时
+  // 不被 remux 直喂接管——都走工厂 MSE 引擎，不满足条件就地报错，不回落到 vff/vmp4 直喂；
+  // 直喂分支只服务 vff / vmp4。
   const preferVffMse =
     prefsStore.playbackMode === 'vffmse' ||
     prefsStore.playbackMode === 'vffmse-dual' ||
@@ -356,7 +355,7 @@ async function loadIntoSlot(
       currentTime.value = resume
       bufferedEnd.value = resume
       duration.value = props.durationHint || props.currentEpisode?.duration_seconds || 0
-      emit('mode-change', 'proxy')
+      emit('mode-change', remux.route)
       if (autoplay) {
         el.play().catch(() => {})
       } else {
@@ -366,7 +365,7 @@ async function loadIntoSlot(
     return
   }
 
-  // 工厂按偏好 / ffmpeg 可用性 / 流条件选择 direct 或 proxy 引擎；二者互斥。
+  // 工厂按偏好解析 vffmse 系 MSE 引擎；各引擎互斥。
   const player = createPlayer(el, stream, forceMode)
   if (player) {
     slotPlayer[slot] = player
@@ -441,7 +440,7 @@ watch(
       preloadReady.value = false
       isBuffering.value = false
       streamOffsetSec.value = 0
-      emit('mode-change', slotMode[other] || 'proxy')
+      emit('mode-change', slotMode[other] ?? 'vmp4')
       applyAudioPrefs(otherEl)
       if (props.resumeSeconds > 2 && props.resumeSeconds < (otherEl.duration || props.durationHint || Infinity) - 3) {
         otherEl.currentTime = props.resumeSeconds
@@ -858,8 +857,7 @@ function seekTo(targetSec: number) {
   const maxT = duration.value > 0 ? Math.max(0, duration.value - 0.5) : Infinity
   const clamped = Math.min(maxT, Math.max(0, targetSec))
 
-  // 播放器实例（direct / proxy）内部自行处理 seek：直连走 Range 取目标 GOP，
-  // 代理走分片定位；组件只调用统一的 seekTo，不感知具体引擎。
+  // MSE 播放器实例内部自行处理 seek：分片定位到目标 GOP；组件只调用统一的 seekTo，不感知具体引擎。
   const player = slotPlayer[activeSlot.value]
   if (player) {
     player.seekTo(clamped)
@@ -1173,7 +1171,7 @@ function isPaused(): boolean {
 }
 
 /**
- * 动态切换播放引擎（direct ↔ proxy）。两类引擎互斥：切换前先 dispose 旧实例释放资源，
+ * 动态切换播放引擎（vffmse 系 MSE 通路）。引擎互斥：切换前先 dispose 旧实例释放资源，
  * 再按指定引擎重建，并从当前播放位置续播。
  */
 function switchEngine(mode: PlayerMode): void {
@@ -1183,13 +1181,7 @@ function switchEngine(mode: PlayerMode): void {
   const current = slotPlayer[slot]
   if (current && current.mode === mode) return
 
-  // ffmpeg 明确不可用时禁止强制走后端代理，回退前端直连；null（未知）不锁死。
-  const ffmpegOk = runtimeStore.value.ffmpegAvailable !== false
   let target: PlayerMode = mode
-  if (target === 'proxy' && !ffmpegOk) {
-    target = 'direct'
-    prefsStore.playbackMode = 'direct'
-  }
 
   // 清掉上一轮的错误态，避免残留遮罩
   streamError.value = ''

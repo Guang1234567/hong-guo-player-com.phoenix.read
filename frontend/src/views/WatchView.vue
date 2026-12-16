@@ -667,8 +667,8 @@ onBeforeUnmount(() => {
                 <option v-if="canVffMseTs" value="vffmse-dual-global-ts">前端・MSE・双 SB・全局轴 + 前端・本地解密・pure-TS</option>
                 <option v-if="activeStream?.vffmse_url" value="vffmse-dual-global-go">前端・MSE・双 SB・全局轴 + 后端・流式解密・pure-golang</option>
                 <option v-if="activeStream?.vffmse_url" value="vffmse-dual-global">前端・MSE・双 SB・全局轴 + 后端・流式解密・ffmpeg</option>
-                <option v-if="activeStream?.vffmse_url" value="vffmse-dual">前端・MSE・双 SB + 后端・流式解密・ffmpeg</option>
                 <option v-if="activeStream?.vffmse_url" value="vffmse-global">前端・MSE・单 SB・全局轴 + 后端・流式解密・ffmpeg</option>
+                <option v-if="activeStream?.vffmse_url" value="vffmse-dual">前端・MSE・双 SB + 后端・流式解密・ffmpeg</option>
                 <option v-if="activeStream?.vffmse_url" value="vffmse">前端・MSE・单 SB + 后端・流式解密・ffmpeg</option>
               </select>
             </div>

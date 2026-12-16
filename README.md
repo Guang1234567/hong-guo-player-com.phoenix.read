@@ -16,7 +16,7 @@
 
 ---
 
-## 运行时截图
+## 界面
 
 <table>
   <tr>
@@ -24,6 +24,29 @@
     <td width="50%"><img src="./docs/images/程序运行时截图_002.png" alt="程序运行时截图_002" width="100%"></td>
   </tr>
 </table>
+
+## 核心功能
+
+播放器提供两条**直喂**路线和六条 **MSE** 路线，可在播放页下拉里随时切换；彼此之间不做自动回退。
+
+| 模式标识 | 下拉选项 | 大白话说明 |
+| --- | --- | --- |
+| `vmp4` | 后端・流式解密・pure-golang | 后端纯 Go 按需解密，拼成一个虚拟可寻址的渐进 MP4，浏览器原生 `<video>` 直接吃，按字节自己拖进度；不依赖 ffmpeg dll。 |
+| `vff` | 后端・流式解密・ffmpeg | 后端借 ffmpeg 库解密并重封装成 fMP4，同样交给浏览器原生 `<video>` 直喂；依赖 `lib/ffmpeg` dll。 |
+| `vffmse` | 前端・MSE・单 SB + 后端・ffmpeg | 后端 ffmpeg 按需出一片 fMP4，前端用 MSE 喂给播放器；音视频混装在一条缓冲（单 SB）；每片先归零，前端再按起点拼回全局时间。 |
+| `vffmse-dual` | 前端・MSE・双 SB + 后端・ffmpeg | 同样走后端 ffmpeg 出片，但视频、音频分两条缓冲（双 SB）分别喂。 |
+| `vffmse-global` | 前端・MSE・单 SB・全局轴 + 后端・ffmpeg | 后端 ffmpeg 出片、单 SB；分片自带整集绝对位置，前端不再做偏移拼接，时间轴连续。 |
+| `vffmse-dual-global` | 前端・MSE・双 SB・全局轴 + 后端・ffmpeg | 全局轴 + 双 SB，出片仍由后端 ffmpeg 负责。 |
+| `vffmse-dual-global-go` | 前端・MSE・双 SB・全局轴 + 后端・pure-golang | 全局轴 + 双 SB，但解密和组片由后端纯 Go 完成，不走 ffmpeg。 |
+| `vffmse-dual-global-ts` | 前端・MSE・双 SB・全局轴 + 前端・本地解密・pure-TS | 全局轴 + 双 SB，解密和组片都在浏览器前端本地完成（pure-TS），前端直连 CDN 取原始加密流，不经后端代理。 |
+
+**概念解析：**
+
+- **直喂**：浏览器原生 `<video>.src` 直接指向后端 MP4，像看普通网页视频那样自己发字节请求、拖进度。
+- **MSE**：前端用 MediaSource 一段段把分片 `appendBuffer` 进播放器再播放；便于按需 seek、按秒补片。
+- **单 SB / 双 SB**：SB = SourceBuffer（喂给播放器的一条缓冲）。单 SB 把音视频混装一条；双 SB 视频、音频分两条，互不干扰。
+- **offset 口径 / 全局轴**：offset 口径下后端把每片时间归零，前端按起点拼回全局位置；全局轴下分片自带整集绝对位置，前端偏移置 0，时间轴天然连续。
+- **后端 ffmpeg / 后端 pure-Go / 前端本地 TS**：分别表示解密和组片发生在哪一侧——后端 ffmpeg 库、后端纯 Go 程序，还是浏览器前端本地。
 
 ## 目录结构
 
@@ -44,11 +67,24 @@ hong-guo-player-com.phoenix.read/
 │       ├── ffmpeg_binding/      # ffmpeg dll 懒加载 / 符号 / ABI 镜像（vff、vffmse 共用）
 │       ├── vmp4/               # 纯 Go CENC-AES-CTR 解密 + 虚拟可寻址渐进 MP4 直喂
 │       ├── vff/                # ffmpeg 库内解密 + remux 成 fMP4，原生 <video>.src 直喂
-│       └── vffmse/             # ffmpeg 库内 demux，按需按秒 seek 出 fMP4，前端 MSE 消费
+│       └── vffmse/             # MSE 按需 seek 出 fMP4，前端 appendBuffer 消费
+│           ├── single_buf_offset/    # 单 SB · offset 口径（片内归零 + timestampOffset 拼轴）
+│           ├── dual_buf_offset/      # 双 SB · offset 口径（视/音分轨）
+│           ├── single_buf_global/    # 单 SB · 全局连续轴（tfdt 回写整集绝对位置）
+│           ├── dual_buf_global/     # 双 SB · 全局连续轴，后端 ffmpeg 组片
+│           └── dual_buf_global_go/  # 双 SB · 全局连续轴，后端纯 Go 组片
+│           # 注：pure-TS 通路（dual_buf_global_ts）组片在前端本地完成，后端无对应出口
 ├── third_party/openhongguo/    # 协议 SDK（本地 vendored）
 ├── lib/ffmpeg/                 # vff / vffmse 路线运行期 ffmpeg 9.1.0 共享库 dll（Git LFS 管理）
 └── frontend/                   # Vue3 + Vite 前端（迁移自 openhongguo-web）
     ├── src/
+    │   └── media/vffmse/       # 前端 MSE 通路：transport / policy / engine + 六子目录
+    │       ├── single_buf_offset/    # 单 SB · offset 口径
+    │       ├── dual_buf_offset/      # 双 SB · offset 口径
+    │       ├── single_buf_global/    # 单 SB · 全局轴
+    │       ├── dual_buf_global/      # 双 SB · 全局轴 · 后端 ffmpeg
+    │       ├── dual_buf_global_go/   # 双 SB · 全局轴 · 后端 pure-Go
+    │       └── dual_buf_global_ts/   # 双 SB · 全局轴 · 前端本地 pure-TS
     ├── package.json
     ├── vite.config.ts          # 产物输出到 frontend/dist，供 Go embed 内嵌
     └── dist/                   # 前端构建产物（go:embed all:frontend/dist）
@@ -92,8 +128,8 @@ wails3 task dev
 # 等价于：wails3 dev -config ./build/config.yml -port 9245
 ```
 
-- 前端由 Vite dev server 提供（端口见 `Taskfile.yml` 的 `VITE_PORT`），
-  `/api` 由 Go 后端处理；Vite 开发代理指向 `127.0.0.1:8080`。
+- 前端由 Vite dev server 提供（端口 `9245`，见 `Taskfile.yml` 的 `VITE_PORT`）；
+  `/api` 由 Go 后端（`7788`）处理，Vite 开发代理转发到后端。
 - 首次运行会自动安装前端依赖并生成 Wails bindings（本项目未暴露绑定方法，bindings 为空）。
 
 ### 2. 纯手动构建（不依赖 wails3 CLI 任务）
@@ -134,8 +170,8 @@ wails3 task package INSTALL_SCOPE=user
 除桌面窗口外，应用默认再启动一个同源 HTTP 服务，便于用系统浏览器（含局域网内其它设备）
 访问同一套前端与 `/api` 后端：
 
-- 监听地址：`127.0.0.1:8080`
-- 覆盖方式：环境变量 `HGPP_WEB_ADDR`（设为 `0.0.0.0:8080` 允许局域网访问；设为 `-` 关闭）
+- 监听地址：`0.0.0.0:7788`
+- 覆盖方式：环境变量 `HGPP_WEB_ADDR`（设为 `127.0.0.1:7788` 仅本机访问；设为 `-` 关闭）
 
 ## 环境变量
 
@@ -146,13 +182,14 @@ Hong-Guo          Player        Phoenix
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `HGPP_DATA_DIR` | 系统用户目录下的应用目录 | 数据根目录（设备档案、设置、媒体缓存、日志） |
-| `HGPP_WEB_ADDR` | `127.0.0.1:8080` | 浏览器访问用的同源 HTTP 地址，`-` 关闭 |
+| `HGPP_WEB_ADDR` | `0.0.0.0:7788` | 浏览器访问用的同源 HTTP 地址，`-` 关闭 |
 | `HGPP_SIGNER_URL` | 空 | 远端签名服务地址（可选） |
 | `HGPP_SIGNER_TOKEN` | 空 | 远端签名服务令牌（可选） |
 | `HGPP_DEVICE_RESETS` | `3` | 匿名设备身份重置次数 |
 | `HGPP_CACHE_MAX_MB` | `512` | 媒体/图片缓存上限（MB） |
 | `HGPP_FFMPEG_PATH` | 空 | 本机 FFmpeg 可执行文件路径（可选，用于服务端转封装兜底） |
-| `HGPP_DEBUG_PORT` | `9222` | 开发模式 WebView2 远程调试端口 |
+| `HGPP_DEBUG_PORT` | `9222` | WebView2 远程调试端口（CDP）；未设置且非 dev 模式时不开启 |
+| `FRONTEND_DEVSERVER_URL` | 空 | dev 模式前端 dev server 地址（`wails3 dev` 自动注入）；用于识别开发态并开启调试端口 |
 
 ## 数据目录
 
@@ -174,23 +211,41 @@ Hong-Guo          Player        Phoenix
 - 剧集：`GET /api/series/{id}`、`/seasons`、`/recommend`、`/episodes/{episodeId}/danmaku`
 - 人物：`GET /api/person/{id}`、`/api/person/{id}/works`
 - 播放：`GET /api/episodes/{id}/play`、`GET /api/stream/{token}`
-- 播放路线：`GET /api/vmp4/play/{token}`、`GET /api/vff/play/{token}`、
-  `GET /api/vffmse/{token}/init`、`/play?seek_tick=<刻度>` 或 `/play?seek_pts=<秒>`
 - 代理：`GET /api/img`（图片/HEIC）
 - 状态与维护：`GET /api/status`、`GET /api/health`、`POST /api/settings/signer`、
   `POST /api/device/reset`、`POST /api/cache/clear`
 
-## 播放路线（三条并行，可切换）
+播放路线后端出口（`{token}` 为播放流令牌）：
 
-播放器在后端维护三条**同级、并行、可互切**的解码路线；彼此之间不做自动回退、不设看门狗兜底。一条流同时具备多条路线时，前端路线下拉让用户选择。
+| 通路 | 后端出口 |
+| --- | --- |
+| `vmp4` | `GET /api/vmp4/play/{token}`、`GET /api/vmp4/download/{token}` |
+| `vff` | `GET /api/vff/play/{token}` |
+| `vffmse`（单 SB · offset） | `GET /api/vffmse/{token}/init`、`/play` |
+| `vffmse-dual`（双 SB · offset） | `GET /api/vffmse/{token}/dual_init`、`/dual_play` |
+| `vffmse-global`（单 SB · 全局轴） | `GET /api/vffmse/{token}/global_init`、`/global_play` |
+| `vffmse-dual-global`（双 SB · 全局轴 · ffmpeg） | `GET /api/vffmse/{token}/dual_global_init`、`/dual_global_play` |
+| `vffmse-dual-global-go`（双 SB · 全局轴 · pure-Go） | `GET /api/vffmse/{token}/dual_global_go_init`、`/dual_global_go_play` |
+| `vffmse-dual-global-ts`（双 SB · 全局轴 · pure-TS） | 无后端出口；前端直连 CDN `direct_url` / `backup_url` 本地解密组片 |
+
+> MSE 取片 `/play` 支持 `seek_tick=<关键帧原始刻度>`（无损喂库）或 `seek_pts=<秒>`（秒级定位）。
+
+## 播放路线（同级并行，可切换）
+
+播放器维护多条**同级、并行、可互切**的解码路线；彼此之间不做自动回退、不设看门狗兜底。一条流同时具备多条路线时，前端路线下拉让用户选择。
 
 > 路线隔离：用户选中某条路线后，运行期失败只在该路线内部重试（退避到策略上限），随后就地抛出致命错误并标错，**不会**自动落到另一条路线（如 vffmse 不具备条件时不回退 vff / vmp4 / 直连）。切换到别的路线只能由用户在下拉里显式选择，触发整集重载或引擎热切换。
 
-| 路线 | 后端 | 前端 | 说明 |
-| --- | --- | --- | --- |
-| `vmp4` | 纯 Go 实现 CENC-AES-CTR 解密，按样本解密后回填成虚拟可寻址渐进 MP4 | 原生 `<video>.src` 直喂，浏览器按字节 Range 取片 | 不依赖 ffmpeg dll |
-| `vff` | ffmpeg 库内解密 + 库内 remux 成 fMP4 | 原生 `<video>.src` 直喂 | 依赖 `lib/ffmpeg` dll |
-| `vffmse` | ffmpeg 库内 demux（读包 / 解密 / 按需 seek）；喂库入参与续片锚点走呈现轴 PTS（对齐 mpv `demux_seek_lavf` 喂 PTS + BACKWARD）。续片锚点回传边界关键帧 **PTS 原始流刻度**（`seek_tick` 无损喂库，不经秒浮点往返——往返会压低刻度致 BACKWARD 错退上一 GOP）；秒值仅给前端水位比较。分片起点回传 DTS 仅作 MSE `timestampOffset` 对齐；后端在新会话内 seek 到关键帧后按需读出一片 fMP4；**不预切段、不出段清单、不回填**对外可寻址 MP4 | 前端 MSE `appendBuffer` 消费 init 段 + 按需分片 | 依赖 `lib/ffmpeg` dll；决策层参照 mpv |
+| 模式 | 播放方式 | 解密 · 组片侧 | 缓冲结构 | 时间轴口径 | 后端依赖 |
+| --- | --- | --- | --- | --- | --- |
+| `vmp4` | 原生 `<video>.src` 直喂渐进 MP4 | 后端纯 Go CENC-AES-CTR 解密 | 浏览器原生字节 Range | 保留全局原始 PTS | 无 ffmpeg |
+| `vff` | 原生 `<video>.src` 直喂 fMP4 | 后端 ffmpeg 库内解密 + remux | 浏览器原生直喂 | 库内 remux 重排，全局位置靠 offset 补偿 | `lib/ffmpeg` dll |
+| `vffmse` | 前端 MSE `appendBuffer` | 后端 ffmpeg demux 出片 | 单 SB（音视频混装） | offset：片内归零，前端按 DTS 拼轴 | `lib/ffmpeg` dll |
+| `vffmse-dual` | 前端 MSE `appendBuffer` | 后端 ffmpeg 出片 | 双 SB（视 / 音分轨） | offset 口径 | `lib/ffmpeg` dll |
+| `vffmse-global` | 前端 MSE `appendBuffer` | 后端 ffmpeg 出片 | 单 SB | 全局轴：tfdt 回写整集绝对位置，offset 置 0 | `lib/ffmpeg` dll |
+| `vffmse-dual-global` | 前端 MSE `appendBuffer` | 后端 ffmpeg 组片 | 双 SB | 全局轴 | `lib/ffmpeg` dll |
+| `vffmse-dual-global-go` | 前端 MSE `appendBuffer` | 后端纯 Go 解密组片 | 双 SB | 全局轴 | 无 ffmpeg |
+| `vffmse-dual-global-ts` | 前端 MSE `appendBuffer` | 前端本地 pure-TS 解密组片，直连 CDN | 双 SB | 全局轴 | 无后端代理出口 |
 
 ### vffmse 前端三层（可插拔）
 
@@ -207,5 +262,5 @@ Hong-Guo          Player        Phoenix
 ## 备注
 
 - 前端的历史、收藏等轻量状态保存在 WebView 本地存储；设备档案与媒体缓存由后端落盘到数据目录。
-- 播放优先使用浏览器直连 CDN + 本地解密（WebCrypto / MSE）；对受保护或需要兜底的场景改走服务端流媒体代理。
+- 解密与组片分两类：多数通路经后端流媒体代理完成（vff 后端 ffmpeg、vffmse 后端 ffmpeg / 纯 Go、vmp4 后端纯 Go）；`vffmse-dual-global-ts` 在浏览器前端本地解密组片，直连 CDN 取原始流。
 - Linux 原生构建需要 GTK4 + WebKitGTK 6.0 开发库；本项目以 Windows 桌面为主要目标平台。

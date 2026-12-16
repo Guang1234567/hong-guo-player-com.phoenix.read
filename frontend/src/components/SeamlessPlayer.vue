@@ -1196,11 +1196,13 @@ function switchEngine(mode: PlayerMode): void {
   // 拆除旧实例前先采集感知快照：暂停/播放意图 + 播放位置。
   // 倍速、音量/静音由 loadIntoSlot 内的 applyAudioPrefs 按偏好恢复；缓冲/解密会话不恢复。
   const oldEl = videoRefs.value[slot]
+  // 快照位置必须按全局感知口径合成：vff 直喂会话元素本地时间从近 0 重排、全局位置靠
+  // streamOffsetSec 补偿；裸取 el.currentTime 会漏掉 offset，切到 MSE 时被带回近 0 起播。
   const snapshot: PlaybackSnapshot = {
     paused: oldEl ? oldEl.paused : false,
     position:
       oldEl && Number.isFinite(oldEl.currentTime) && oldEl.currentTime > 0
-        ? oldEl.currentTime
+        ? streamOffsetSec.value + oldEl.currentTime
         : Math.max(0, currentTime.value),
   }
   // 先释放旧实例（中止在途请求、关闭 MSE、解绑事件），再重建

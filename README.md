@@ -156,11 +156,16 @@ wails3 task build
 
 # 打包安装程序（默认 Windows NSIS）
 wails3 task package
+# 等价于
+wails3 task package FORMAT=nsis
 
 # 指定安装范围 / 格式
 wails3 task package FORMAT=msix
 wails3 task package INSTALL_SCOPE=user
+wails3 task package FORMAT=msix INSTALL_SCOPE=user
 ```
+
+> [What is NSIS and MSIX ?](docs/windows/nsis_and_msix.md)
 
 打包产物位于 `bin/`。修改 `build/config.yml` 中的 `info`（公司、产品、标识、版本）后，
 执行 `wails3 task common:update:build-assets` 即可重新生成图标、syso、plist/清单等资产。

@@ -25,6 +25,15 @@ export interface LaneTail {
   startAt: number
   widthPx: number
   duration: number
+  /** 该轨尾部弹幕所属的折叠组首；无组首时为 null。 */
+  group: ActiveItem | null
+}
+
+/** 组首后方紧邻弹幕的几何快照（对齐参照端 laneTail behind）。 */
+export interface TailSnapshot {
+  startAt: number
+  widthPx: number
+  duration: number
 }
 
 export interface ActiveItem {
@@ -35,7 +44,18 @@ export interface ActiveItem {
   track: number
   duration: number
   widthPx: number
+  /** 入场时刻的真实时钟（performance.now，避让轨迹快照用）。 */
   bornAt: number
+  /** 入场时刻的视频时间轴（ms，归并时间窗基准；对齐参照端 b.At）。 */
+  bornAtMs: number
+  /** 后方紧邻弹幕快照；组首挂角标加宽前据此做反向避让。 */
+  behind: TailSnapshot | null
+  /** 累计被按住静止的真实时钟时长（ms；对齐参照端 dmHeld.by）。 */
+  heldBy: number
+  /** 本次按住起始的真实时钟时刻（对齐参照端 dmHeld.since）。 */
+  heldSince: number
+  /** 当前是否被按住静止（对齐参照端 dmHeld.still）。 */
+  heldStill: boolean
 }
 
 /** 喂入引擎的弹幕最小结构（与 api/client.ts 的 Danmaku 兼容）。 */
@@ -125,31 +145,44 @@ export class DanmakuEngine {
   }
 
   /** 在飞列表中按归一化文本找可折入的组首（受归并时间窗约束）。 */
-  private findMerge(key: string, perfNow: number, W: number): ActiveItem | null {
-    const merged = this.active.find((it) => it.fold === key)
-    if (!merged) return null
-    // 对齐参照端 g.until：只在组首头部飞到屏幕中点之前折入；过窗另起一条。
-    const halfRatio = W / 2 / (W + merged.widthPx)
-    const ageSec = (perfNow - merged.bornAt) / 1000
-    return ageSec <= merged.duration * halfRatio ? merged : null
+  private findMerge(key: string, nowMs: number, W: number): ActiveItem | null {
+    // 同一 fold 可能并存老超窗组首与新组首（老条目动画结束前仍在 active）：
+    // 对齐参照端 repeat[key] 只认当前组首，故逐条跳过超窗残留，命中首个窗内组首。
+    for (const it of this.active) {
+      if (it.fold !== key) continue
+      // 对齐参照端 g.until：只在组首头部飞到屏幕中点之前折入；过窗另起一条。
+      // 年龄按视频时间轴算（对齐 b.At），暂停 / seek / 倍速不会让真实时钟虚走超窗。
+      const halfRatio = W / 2 / (W + it.widthPx)
+      const ageSec = (nowMs - it.bornAtMs) / 1000
+      if (ageSec <= it.duration * halfRatio) return it
+    }
+    return null
   }
 
-  /** 自上而下选第一条可安全进入的轨道；全满时选尾部离场最早（最空）的一条。 */
+  /**
+   * 并入前反向避让（对齐参照端 dmFold）：组首挂角标加宽后，尾部是否仍让出
+   * dmGap 给后方紧邻弹幕，且后车不会追上组首；不通过则放弃并入、另起新轨。
+   */
+  private fitsBehind(head: ActiveItem, W: number): boolean {
+    const behind = head.behind
+    if (!behind) return true
+    const room = estimateWidth(head.spans, head.count + 1)
+    if (room <= head.widthPx) return true
+    // 前车（组首，按 room 加宽）快照；后车速度按其自身几何估算。
+    const headAfter: LaneTail = { startAt: this.effectiveStart(head), widthPx: room, duration: head.duration, group: null }
+    const behindV = (W + behind.widthPx) / behind.duration
+    return keepsClear(headAfter, behind.startAt, behind.widthPx, behindV, W)
+  }
+
+  /**
+   * 自上而下选第一条可安全进入的轨道；全部轨道都避让不开时返回 -1，
+   * 对齐参照端 lane=-1：超载弹幕丢弃，不再兜底强塞进最空轨。
+   */
   private chooseTrack(tw: number, v: number, now: number, W: number): number {
     for (let t = 0; t < TRACK_COUNT; t++) {
       if (keepsClear(this.laneTail[t], now, tw, v, W)) return t
     }
-    let chosen = 0
-    let best = Infinity
-    for (let t = 0; t < TRACK_COUNT; t++) {
-      const tail = this.laneTail[t]
-      const free = tail ? tail.startAt + tail.duration * 1000 : 0
-      if (free < best) {
-        best = free
-        chosen = t
-      }
-    }
-    return chosen
+    return -1
   }
 
   /** 按当前播放时刻调度一批弹幕入场 / 归并。 */
@@ -170,8 +203,8 @@ export class DanmakuEngine {
       const spans = splitSpans(dm.text)
       const key = foldKey(dm.text)
 
-      const merged = this.findMerge(key, perfNow, W)
-      if (merged) {
+      const merged = this.findMerge(key, nowMs, W)
+      if (merged && this.fitsBehind(merged, W)) {
         merged.count++
         merged.widthPx = estimateWidth(merged.spans, merged.count)
         continue
@@ -182,9 +215,10 @@ export class DanmakuEngine {
       const duration = durationFor(em)
       const v = (W + widthPx) / duration
       const chosen = this.chooseTrack(widthPx, v, perfNow, W)
-
-      this.laneTail[chosen] = { startAt: perfNow, widthPx, duration }
-      this.active.push({
+      // 全满：超载弹幕丢弃，对齐参照端 lane=-1，不挂尾、不入场。
+      if (chosen < 0) continue
+      const old = this.laneTail[chosen]
+      const item: ActiveItem = {
         key: `${dm.id || this.nextIdx}-${perfNow}-${chosen}`,
         spans,
         fold: key,
@@ -193,7 +227,19 @@ export class DanmakuEngine {
         duration,
         widthPx,
         bornAt: perfNow,
-      })
+        bornAtMs: nowMs,
+        behind: null,
+        heldBy: 0,
+        heldSince: 0,
+        heldStill: false,
+      }
+      // 旧尾部若属于折叠组首，把新车记为该组首后方紧邻弹幕（对齐参照端 g.behind=t，
+      // 存的是后方新车的几何：入场时刻/宽/时长），供并入前反向避让。
+      if (old?.group) {
+        old.group.behind = { startAt: perfNow, widthPx, duration }
+      }
+      this.laneTail[chosen] = { startAt: perfNow, widthPx, duration, group: item }
+      this.active.push(item)
       spawned++
     }
   }
@@ -209,9 +255,14 @@ export class DanmakuEngine {
     return (this.screenW + it.widthPx) / it.duration
   }
 
-  /** 还原成车道尾部记录：起飞时刻取入场时刻。 */
+  /** 等效起飞时刻：入场时刻 + 累计被按住静止的时长（对齐参照端 bulletStart + dmHeld.by）。 */
+  private effectiveStart(it: ActiveItem): number {
+    return it.bornAt + it.heldBy
+  }
+
+  /** 还原成车道尾部记录：起飞时刻取折算后的等效起飞时刻。 */
   private tailOf(it: ActiveItem): LaneTail {
-    return { startAt: it.bornAt, widthPx: it.widthPx, duration: it.duration }
+    return { startAt: this.effectiveStart(it), widthPx: it.widthPx, duration: it.duration, group: null }
   }
 
   /**
@@ -233,11 +284,24 @@ export class DanmakuEngine {
    * out[i].x 判断前后），作为硬门槛；轨迹预判只用来兜“恢复滚动后会不会追上”。
    * 不传 conflict 时退回纯轨迹模型（仅用于测试 / 无 DOM 环境）。
    */
+  /** 进入悬停：记录本次按住起始时刻（对齐参照端 holdUnder 置 h.still / h.since）。 */
+  markHoldStart(item: ActiveItem): void {
+    if (item.heldStill) return
+    item.heldStill = true
+    item.heldSince = performance.now()
+  }
+
   releaseHover(
     item: ActiveItem,
     conflict?: (me: ActiveItem, other: ActiveItem) => boolean,
   ): void {
     const now = performance.now()
+    // 松开：把本次按住静止的时长累计进 heldBy，退出静止态（对齐参照端 h.by += at-h.since）。
+    if (item.heldStill) {
+      item.heldBy += Math.max(0, now - item.heldSince)
+      item.heldStill = false
+    }
+    const effStart = this.effectiveStart(item)
     const others = this.active.filter((i) => i.key !== item.key)
     const trackClear = (track: number) =>
       !others.some((o) => {
@@ -255,11 +319,12 @@ export class DanmakuEngine {
         }
       }
     }
-    // 释放后把所在轨尾部记录刷新到当前时刻，后续新弹幕按本条当前位置避让。
+    // 释放后把所在轨尾部记录刷成折算后的等效起飞时刻，后续新弹幕按本条避让。
     this.laneTail[item.track] = {
-      startAt: now,
+      startAt: effStart,
       widthPx: item.widthPx,
       duration: item.duration,
+      group: item.count >= 2 ? item : null,
     }
   }
 }

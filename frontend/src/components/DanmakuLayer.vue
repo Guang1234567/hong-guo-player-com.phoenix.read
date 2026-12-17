@@ -26,6 +26,7 @@ function screenWidth(): number {
 
 function onEnter(item: ActiveItem) {
   engine.hoverKey = item.key
+  engine.markHoldStart(item)
 }
 
 function rectOf(key: string): DOMRect | null {

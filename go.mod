@@ -19,4 +19,4 @@ require (
 )
 
 // 协议 SDK : Guang1234567/openhongguo 含上游社区兼容修复，
-replace github.com/beilunyang/openhongguo => github.com/Guang1234567/openhongguo v0.4.2-0.20261202155353-ee4a8116677e
+replace github.com/beilunyang/openhongguo => github.com/Guang1234567/openhongguo v0.4.2-0.20261218144944-c7eff22c7f60

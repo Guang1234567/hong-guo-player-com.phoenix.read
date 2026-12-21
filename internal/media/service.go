@@ -30,6 +30,7 @@ import (
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vffmse/single_buf_offset"
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vmp4"
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/parallel"
+	"github.com/beilunyang/openhongguo/adapters/httptransport"
 	"github.com/beilunyang/openhongguo/sdk"
 	"github.com/beilunyang/openhongguo/sdk/model"
 )
@@ -125,6 +126,10 @@ type Service struct {
 
 	decryptSem *parallel.Semaphore
 	imgSem     *parallel.Semaphore
+
+	// capture 镜像 SDK 主路径播放响应原始 JSON，供应用层 fplay fallback 兜底提取
+	// 内嵌 fallback_api；不改 SDK 源码。
+	capture *rawCapture
 
 	// clearInflight 缓存整集明文渐进 MP4 解密落盘的单飞通道，key 为 cacheKey。
 	clearInflight sync.Map
@@ -223,6 +228,7 @@ func NewService(cfg Config) (*Service, error) {
 		tokens:        make(map[string]*streamEntry),
 		playbackCache: make(map[string]*playbackCacheEntry),
 		inflight:      make(map[string]*inflightJob),
+		capture:       &rawCapture{},
 		decryptSem:    parallel.NewSemaphore(cfg.MaxConcurrent),
 		imgSem:        parallel.NewSemaphore(8),
 	}
@@ -239,6 +245,15 @@ func NewService(cfg Config) (*Service, error) {
 
 	go s.cleanupLoop()
 	return s, nil
+}
+
+// CaptureTransport 返回包裹内层传输的捕获 Transport，供 api.Server 注入 SDK；
+// 主路径播放响应会被镜像到 s.capture，供应用层兜底读取内嵌 fallback_api。
+func (s *Service) CaptureTransport(inner sdk.Transport) sdk.Transport {
+	if inner == nil {
+		inner = httptransport.New()
+	}
+	return &captureTransport{inner: inner, cap: s.capture}
 }
 
 // FFmpegAvailable reports whether ffmpeg was found for decrypting protected episodes.
@@ -432,6 +447,23 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID, se
 	if err != nil {
 		return nil, err
 	}
+
+	// 主路径只下发不可解的 bytevc2（VVC）时，应用层走内嵌 fplay fallback_api
+	// 换 HEVC（codec_type=3）重试；兜底逻辑在本项目业务层完成，不改 SDK。
+	if !hasDecodableStream(pb) {
+		if fb := s.resolveFallback(ctx, episodeID); fb != nil && hasDecodableStream(fb) {
+			pb = fb
+			keyHex = "" // 主路径遗留密钥不带入兜底流；按兜底模型重新解
+			if pb.Protected {
+				key, kerr := sdk.ContentKey(pb)
+				if kerr != nil {
+					return nil, fmt.Errorf("derive fallback content key: %w", kerr)
+				}
+				keyHex = key.Hex
+			}
+		}
+	}
+
 	if pb == nil || len(pb.Streams) == 0 {
 		return nil, sdk.ErrContentUnavailable
 	}
@@ -573,6 +605,24 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID, se
 	s.mu.Unlock()
 
 	return info, nil
+}
+
+// resolveFallback 在主路径不可解时，从捕获的原始响应提取内嵌 fallback_api 并请求
+// fplay 兜底；失败记日志并返回 nil，由调用方保留主路径结果。
+func (s *Service) resolveFallback(ctx context.Context, episodeID string) *model.Playback {
+	raw := s.capture.latest()
+	fbURL := extractFallbackAPI(raw)
+	if fbURL == "" {
+		return nil
+	}
+	pb, err := resolveFallbackPlayback(ctx, s.httpClient, fbURL, episodeID)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Printf("fallback_api ep=%s: %v", episodeID, err)
+		}
+		return nil
+	}
+	return pb
 }
 
 // ServeStream serves either a proxied clear stream or an FFmpeg-decrypted MP4.
@@ -1300,8 +1350,12 @@ func streamRank(s model.Stream) int {
 // caller must fall back to another quality. device_level=1 normally avoids this,
 // but the server still occasionally serves bytevc2 for lower resolutions.
 func isUnsupportedCodec(codec string) bool {
-	c := strings.ToLower(strings.TrimSpace(codec))
-	return strings.Contains(c, "bvc2") || strings.Contains(c, "bytevc2")
+	c := strings.NewReplacer(".", "", "-", "", "_", "", " ", "").Replace(strings.ToLower(strings.TrimSpace(codec)))
+	switch c {
+	case "bytevc2", "bvc2", "vvc", "vvc1", "vvi1", "h266":
+		return true
+	}
+	return false
 }
 
 func codecPreference(codec string) int {

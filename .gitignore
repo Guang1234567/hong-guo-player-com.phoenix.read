@@ -28,6 +28,9 @@ settings.json
 # 日志
 *.log
 
+# 性能 / 诊断探针临时落盘数据
+.perf/
+
 # IDE / OS
 .idea/
 .vscode/
@@ -39,3 +42,4 @@ Thumbs.db
 
 # 发布产物
 releases/
+cmd/

@@ -96,6 +96,11 @@ func (s *Server) rebuildClient() error {
 		SignerURL:     s.signerURL,
 		SignerToken:   s.signerToken,
 	}
+	// 注入捕获 Transport：镜像主路径播放响应原始 JSON，供应用层 fplay 兜底读取
+	// 内嵌 fallback_api；不改 SDK 源码。
+	if s.media != nil {
+		opts.Transport = s.media.CaptureTransport(nil)
+	}
 	client, err := adapters.NewClient(s.profilePath, opts)
 	if err != nil {
 		return err

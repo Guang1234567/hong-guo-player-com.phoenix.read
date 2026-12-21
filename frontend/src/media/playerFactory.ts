@@ -1,11 +1,14 @@
-// 播放器工厂：按偏好解析 vffmse 系 MSE 引擎；vff/vmp4 直喂路线由 SeamlessPlayer 接管，
-// 不经本工厂。
+// 播放器工厂：按偏好解析播放引擎——直喂（vff offset 口径 / vmp4 全局轴，<video>.src）
+// 与 vffmse 系 MSE 引擎统一经本工厂产出 BasePlayerSession。
 //
 // SeamlessPlayer 只依赖 BasePlayerSession 接口与本工厂，不直接引用各引擎实现；
 // 各引擎互斥，切换时由组件调用旧实例的 dispose() 释放资源。
 
 import type { StreamOption } from '@/api/client'
+import { pickRemuxRoute } from '@/api/client'
 import { prefsStore } from '@/stores/prefs'
+import { canAttemptVff, createVffPlayer } from './direct/vff/player'
+import { canAttemptVmp4, createVmp4Player } from './direct/vmp4/player'
 import { canAttemptVffMse } from './vffmse/vffmsePlayer'
 import { createVffMseOffsetPlayer } from './vffmse/single_buf_offset/player'
 import { createVffMseDualOffsetPlayer } from './vffmse/dual_buf_offset/player'
@@ -34,8 +37,9 @@ function resolveMode(stream: StreamOption): PlayerMode | null {
     return canAttemptVffMse(stream) ? m : null
   }
 
-  // 非 vffmse 偏好（vff/vmp4 remux 直喂）交 SeamlessPlayer 的直喂链路。
-  return null
+  // 非 vffmse 偏好：评估直喂（vff 库 remux offset 口径 / vmp4 纯 Go 全局轴）。
+  const remux = pickRemuxRoute(stream, prefsStore.remuxRoute)
+  return remux ? remux.route : null
 }
 
 /**
@@ -50,6 +54,12 @@ export function createPlayer(
   forceMode?: PlayerMode | null,
 ): BasePlayerSession | null {
   const mode = forceMode ?? resolveMode(stream)
+  if (mode === 'vff' && canAttemptVff(stream)) {
+    return createVffPlayer(video, stream)
+  }
+  if (mode === 'vmp4' && canAttemptVmp4(stream)) {
+    return createVmp4Player(video, stream)
+  }
   if (mode === 'vffmse' && canAttemptVffMse(stream)) {
     return createVffMseOffsetPlayer(video, stream)
   }

@@ -4,8 +4,8 @@
 // 不直接引用具体引擎。
 //
 // 分层：
-//  - createSessionContext：闭包工厂产出共享上下文（元素 / 流 / 发射器 / 中止控制器 / 事件桥 /
-//    播放控制 / MSE 工具）；引擎私有编排留在各自适配器。
+//  - createBaseContext / createMseContext：闭包工厂产出上下文；底座装元素 / 流 / 发射器 /
+//    事件桥 / 播放控制 / 销毁标记，MSE 上下文在其上组合叠加 SB、分片泵、回源中止与致命错误通道。
 //  - EngineAdapter：引擎适配器接口，由各 source 工厂实现，接管 SB、分片泵、seek、回收等私有编排。
 //  - createPlayerSession：统一薄外壳工厂，把 BasePlayerSession 调用委托给上下文与适配器。
 
@@ -23,8 +23,6 @@ export interface PlaybackSnapshot {
   paused: boolean
   /** 续播位置（秒）。 */
   position: number
-  /** 整集重载（切路线/清晰度/模式）场景：暂停意图以父组件最新 prop 为准，规避时序错位。 */
-  fromReload?: boolean
 }
 
 /** 播放器对外暴露的粗粒度状态，供 UI 直接映射控件。 */
@@ -61,6 +59,8 @@ export interface BasePlayerSession {
   start(startSec?: number): Promise<void>
   /** 拖动进度条 / 快捷键seek 到指定秒。 */
   seekTo(sec: number): void
+  /** 当前全局播放位置（秒）。 */
+  getPosition(): number
   play(): void
   pause(): void
   setRate(rate: number): void
@@ -147,53 +147,60 @@ export function waitUpdateEnd(sb: SourceBuffer): Promise<boolean> {
 // --- 组合式共享上下文 -------------------------------------------------------
 
 /**
- * 两类引擎逐字重复的会话状态与能力（组合式共享上下文）：
- * 元素 / 流 / 发射器 / 中止控制器 / 销毁标记 / 泵标记 / 事件桥 / 播放控制 / MSE 工具。
- * 适配器通过 `ctx` 访问这些共享部分；引擎私有编排留在各自适配器内。
+ * 公共底座上下文：两类引擎共用的元素 / 流 / 发射器 / 事件桥 / 播放控制 / 销毁标记。
+ * 适配器工厂只依赖这组底座成员；MSE 专属能力由 MseContext 在其上组合叠加。
  */
-export interface SessionContext {
+export interface BaseContext {
   readonly video: HTMLVideoElement
   readonly stream: StreamOption
   readonly emitter: Emitter
-  abortCtrl: AbortController
   destroyed: boolean
-  pumping: boolean
   statusBound: Record<string, () => void>
-  /** MSE 会话内不可恢复的致命错误；交回 Vue 层降级到原生标签直喂。 */
-  onFatalError: ((err: Error) => void) | null
-  readonly signal: AbortSignal
+  /** 片内归零路线的全局起点补偿秒（vff offset 口径）；全局轴路线恒 0。 */
+  offsetSec: number
 
   on<K extends keyof PlayerEvents>(event: K, cb: PlayerEvents[K]): () => void
   emitStatus(status: PlayerStatus, err?: Error): void
   bridgeVideoEvents(): void
   unbridgeVideoEvents(): void
   seekTo(sec: number): void
+  /** 当前全局播放位置（秒）；片内归零路线已叠加 offsetSec。 */
+  getPosition(): number
   play(): void
   pause(): void
   setRate(rate: number): void
   applyVolume(volume: number, muted: boolean): void
-  fatal(err: Error): void
-  waitForSourceOpen(ms: MediaSource): Promise<void>
-  appendBytes(sb: SourceBuffer, data: Uint8Array): Promise<void>
+  /** 中止在途请求；底座直喂无回源请求，默认空操作，MSE 上下文覆写。 */
+  abort(): void
 }
 
-/** 创建共享上下文；可变生命周期状态挂在返回对象上，供适配器与外壳共享读写。 */
-export function createSessionContext(video: HTMLVideoElement, stream: StreamOption): SessionContext {
-  const emitter = createEmitter()
+/**
+ * MSE 扩展上下文：公共底座与 MSE 专属能力的交叉组合（类型组合，非继承层级）。
+ * 仅 vffmse 系引擎持有；直喂引擎只依赖 BaseContext。
+ */
+export type MseContext = BaseContext & {
+  abortCtrl: AbortController
+  readonly signal: AbortSignal
+  pumping: boolean
+  /** MSE 会话内不可恢复的致命错误；交回 Vue 层降级到原生标签直喂。 */
+  onFatalError: ((err: Error) => void) | null
+  appendBytes(sb: SourceBuffer, data: Uint8Array): Promise<void>
+  waitForSourceOpen(ms: MediaSource): Promise<void>
+  fatal(err: Error): void
+}
 
-  const ctx: SessionContext = {
+/** 创建公共底座上下文：元素 / 流 / 发射器 / 事件桥 / 播放控制 / 销毁标记。 */
+export function createBaseContext(video: HTMLVideoElement, stream: StreamOption): BaseContext {
+  const emitter = createEmitter()
+  const statusBound: Record<string, () => void> = {}
+
+  const base: BaseContext = {
     video,
     stream,
     emitter,
-    abortCtrl: new AbortController(),
     destroyed: false,
-    pumping: false,
-    statusBound: {},
-    onFatalError: null,
-
-    get signal(): AbortSignal {
-      return ctx.abortCtrl.signal
-    },
+    statusBound,
+    offsetSec: 0,
 
     on(event, cb) {
       return emitter.on(event, cb)
@@ -205,7 +212,6 @@ export function createSessionContext(video: HTMLVideoElement, stream: StreamOpti
 
     /** 把 <video> 原生事件映射成引擎状态事件，并转发 duration / timeupdate。 */
     bridgeVideoEvents() {
-      const v = ctx.video
       const map: Record<string, PlayerStatus> = {
         waiting: 'buffering',
         canplay: 'ready',
@@ -214,71 +220,97 @@ export function createSessionContext(video: HTMLVideoElement, stream: StreamOpti
         ended: 'ended',
       }
       for (const [ev, status] of Object.entries(map)) {
-        const bound = () => ctx.emitStatus(status)
-        ctx.statusBound[ev] = bound
-        v.addEventListener(ev, bound)
+        const bound = () => base.emitStatus(status)
+        statusBound[ev] = bound
+        video.addEventListener(ev, bound)
       }
       const onErr = () => {
-        const e = v.error ? new Error(`video error code ${v.error.code}`) : new Error('video error')
-        ctx.emitStatus('error', e)
+        const e = video.error ? new Error(`video error code ${video.error.code}`) : new Error('video error')
+        base.emitStatus('error', e)
         emitter.emit('fatal', e)
       }
-      ctx.statusBound.error = onErr
-      v.addEventListener('error', onErr)
+      statusBound.error = onErr
+      video.addEventListener('error', onErr)
       const onMeta = () => {
-        if (Number.isFinite(v.duration) && v.duration > 0) {
-          emitter.emit('duration', v.duration)
+        if (Number.isFinite(video.duration) && video.duration > 0) {
+          emitter.emit('duration', base.offsetSec + video.duration)
         }
       }
-      ctx.statusBound.loadedmetadata = onMeta
-      v.addEventListener('loadedmetadata', onMeta)
+      statusBound.loadedmetadata = onMeta
+      video.addEventListener('loadedmetadata', onMeta)
       const onTime = () => {
-        const bufferedEnd = v.buffered.length > 0 ? v.buffered.end(v.buffered.length - 1) : v.currentTime
-        const dur = Number.isFinite(v.duration) ? v.duration : 0
-        emitter.emit('timeupdate', v.currentTime, bufferedEnd, dur)
+        const off = base.offsetSec
+        const bufferedEnd = video.buffered.length > 0 ? video.buffered.end(video.buffered.length - 1) : video.currentTime
+        const dur = Number.isFinite(video.duration) ? video.duration : 0
+        emitter.emit('timeupdate', off + video.currentTime, off + bufferedEnd, off + dur)
       }
-      ctx.statusBound.timeupdate = onTime
-      v.addEventListener('timeupdate', onTime)
+      statusBound.timeupdate = onTime
+      video.addEventListener('timeupdate', onTime)
     },
 
     unbridgeVideoEvents() {
-      const v = ctx.video
-      for (const [ev, bound] of Object.entries(ctx.statusBound)) {
-        v.removeEventListener(ev, bound)
+      for (const [ev, bound] of Object.entries(statusBound)) {
+        video.removeEventListener(ev, bound)
       }
-      ctx.statusBound = {}
+      for (const ev of Object.keys(statusBound)) delete statusBound[ev]
     },
 
     seekTo(sec: number) {
-      if (ctx.destroyed) return
+      if (base.destroyed) return
       try {
-        ctx.video.currentTime = Math.max(0, sec)
+        video.currentTime = Math.max(0, sec)
       } catch {
         // ignore
       }
     },
 
+    getPosition() {
+      return base.offsetSec + video.currentTime
+    },
+
     play() {
-      ctx.video.play().catch(() => { })
+      video.play().catch(() => { })
     },
 
     pause() {
-      ctx.video.pause()
+      video.pause()
     },
 
     setRate(rate: number) {
-      ctx.video.playbackRate = rate
+      video.playbackRate = rate
     },
 
     applyVolume(volume: number, muted: boolean) {
-      ctx.video.volume = volume
-      ctx.video.muted = muted
+      video.volume = volume
+      video.muted = muted
     },
+
+    abort() {
+      // 直喂无在途回源请求，无需中止；MSE 上下文覆写为中止 AbortController。
+    },
+  }
+
+  return base
+}
+
+/** 创建 MSE 上下文：展开公共底座后叠加 SB / 泵 / 回源中止 / 致命错误（组合，非继承）。 */
+export function createMseContext(video: HTMLVideoElement, stream: StreamOption): MseContext {
+  const base = createBaseContext(video, stream)
+  const abortCtrl = new AbortController()
+
+  const ctx: MseContext = {
+    ...base,
+    abortCtrl,
+    get signal(): AbortSignal {
+      return abortCtrl.signal
+    },
+    pumping: false,
+    onFatalError: null,
 
     /** 不可恢复错误：同步给旧回调通道并走发射器，供上层降级。 */
     fatal(err: Error) {
       ctx.onFatalError?.(err)
-      emitter.emit('fatal', err)
+      base.emitter.emit('fatal', err)
     },
 
     /** 等待 MediaSource 进入 sourceopen；4.5s 未打开则拒绝。 */
@@ -314,6 +346,10 @@ export function createSessionContext(video: HTMLVideoElement, stream: StreamOpti
       const done = await waitUpdateEnd(sb)
       if (!done) throw new Error('SourceBuffer timed out finishing appendBuffer')
     },
+
+    abort() {
+      abortCtrl.abort()
+    },
   }
 
   return ctx
@@ -321,14 +357,14 @@ export function createSessionContext(video: HTMLVideoElement, stream: StreamOpti
 
 /**
  * 统一会话薄外壳工厂：持有共享上下文与引擎适配器，返回 BasePlayerSession 对象，方法逐条委托。
+ * 上下文由 contextFactory 闭包在装配现场捕获 video/stream 后产出；外壳不再中转这两个值。
  * 具体引擎只补判定谓词与适配器工厂，不再各自复制控制与事件桥代码。
  */
-export function createPlayerSession(
-  video: HTMLVideoElement,
-  stream: StreamOption,
-  adapterFactory: (ctx: SessionContext) => EngineAdapter,
+export function createPlayerSession<C extends BaseContext>(
+  contextFactory: () => C,
+  adapterFactory: (ctx: C) => EngineAdapter,
 ): BasePlayerSession {
-  const ctx = createSessionContext(video, stream)
+  const ctx = contextFactory()
   const adapter = adapterFactory(ctx)
 
   return {
@@ -348,12 +384,11 @@ export function createPlayerSession(
     },
 
     seekTo(sec: number) {
-      // MSE 分片流引擎走显式重建 seek（不被浏览器钳回）；未实现再回退原生 currentTime。
-      if (adapter.seekTo) {
-        adapter.seekTo(sec)
-      } else {
-        ctx.seekTo(sec)
-      }
+      adapter.seekTo(sec)
+    },
+
+    getPosition() {
+      return ctx.getPosition()
     },
 
     play() {
@@ -375,7 +410,7 @@ export function createPlayerSession(
     dispose() {
       if (ctx.destroyed) return
       ctx.destroyed = true
-      ctx.abortCtrl.abort()
+      ctx.abort()
       adapter.cleanup()
       ctx.unbridgeVideoEvents()
     },

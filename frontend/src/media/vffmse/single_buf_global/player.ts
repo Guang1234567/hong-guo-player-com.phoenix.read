@@ -5,13 +5,13 @@
 
 import type { StreamOption } from '@/api/client'
 import type { BasePlayerSession } from '../../playerSession'
-import { createPlayerSession } from '../../playerSession'
+import { createPlayerSession, createMseContext } from '../../playerSession'
 import { canAttemptVffMse } from '../vffmsePlayer'
 import { createVffMseGlobalEngine } from './engine'
 
 /** 单 SB 全局轴通路：混装 fMP4 + 一条合并 SourceBuffer，分片自带绝对基准。 */
 export function createVffMseGlobalPlayer(video: HTMLVideoElement, stream: StreamOption): BasePlayerSession {
-  return createPlayerSession(video, stream, (ctx) => createVffMseGlobalEngine(ctx))
+  return createPlayerSession(() => createMseContext(video, stream), (ctx) => createVffMseGlobalEngine(ctx))
 }
 
 export { canAttemptVffMse as canAttemptVffMseGlobal }

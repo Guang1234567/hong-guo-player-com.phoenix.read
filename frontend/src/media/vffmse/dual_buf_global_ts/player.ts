@@ -7,7 +7,7 @@
 import type { StreamOption } from '@/api/client'
 import { isUnsupportedCodec } from '@/api/client'
 import type { BasePlayerSession } from '../../playerSession'
-import { createPlayerSession } from '../../playerSession'
+import { createPlayerSession, createMseContext } from '../../playerSession'
 import { createVffMseDualGlobalEngine } from '../dual_buf_global/engine'
 import { VffMseDualGlobalTsSource } from './source'
 
@@ -27,7 +27,7 @@ export function createVffMseDualGlobalTsPlayer(
   video: HTMLVideoElement,
   stream: StreamOption,
 ): BasePlayerSession {
-  return createPlayerSession(video, stream, (ctx) =>
+  return createPlayerSession(() => createMseContext(video, stream), (ctx) =>
     createVffMseDualGlobalEngine(ctx, {
       source: new VffMseDualGlobalTsSource(stream, ctx.signal),
       mode: 'vffmse-dual-global-ts',

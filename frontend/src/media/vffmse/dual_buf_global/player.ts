@@ -5,13 +5,13 @@
 
 import type { StreamOption } from '@/api/client'
 import type { BasePlayerSession } from '../../playerSession'
-import { createPlayerSession } from '../../playerSession'
+import { createPlayerSession, createMseContext } from '../../playerSession'
 import { canAttemptVffMse } from '../vffmsePlayer'
 import { createVffMseDualGlobalEngine } from './engine'
 
 /** 双 SB 全局轴通路：分轨双块 + videoSb / audioSb 两条 SourceBuffer。 */
 export function createVffMseDualGlobalPlayer(video: HTMLVideoElement, stream: StreamOption): BasePlayerSession {
-  return createPlayerSession(video, stream, (ctx) => createVffMseDualGlobalEngine(ctx))
+  return createPlayerSession(() => createMseContext(video, stream), (ctx) => createVffMseDualGlobalEngine(ctx))
 }
 
 export { canAttemptVffMse as canAttemptVffMseDualGlobal }

@@ -6,13 +6,13 @@
 
 import type { StreamOption } from '@/api/client'
 import type { BasePlayerSession } from '../../playerSession'
-import { createPlayerSession } from '../../playerSession'
+import { createPlayerSession, createMseContext } from '../../playerSession'
 import { canAttemptVffMse } from '../vffmsePlayer'
 import { createVffMseDualOffsetEngine } from './engine'
 
 /** 双 SB offset 通路：分轨双块 + videoSb / audioSb 两条 SourceBuffer。 */
 export function createVffMseDualOffsetPlayer(video: HTMLVideoElement, stream: StreamOption): BasePlayerSession {
-  return createPlayerSession(video, stream, (ctx) => createVffMseDualOffsetEngine(ctx))
+  return createPlayerSession(() => createMseContext(video, stream), (ctx) => createVffMseDualOffsetEngine(ctx))
 }
 
 export { canAttemptVffMse as canAttemptVffMseDualOffset }

@@ -6,11 +6,11 @@
 // 恒置 0，不再按回传起点 DTS 秒拼轴。
 //
 // 共享上下文（事件桥 / 音量 / 倍速 / 快照续播 / appendBytes 等待 updateend）复用
-// playerSession 的 createSessionContext，Engine 只补私有编排。
+// playerSession 的 createMseContext，Engine 只补私有编排。
 
-import type { SessionContext } from '../../playerSession'
+import type { MseContext } from '../../playerSession'
 import { waitUpdateEnd } from '../../playerSession'
-import { MseSessionUnsupportedError } from '../../playerSource'
+import { EngineAdapter, MseSessionUnsupportedError } from '../../playerSource'
 import { VffMseGlobalTransport } from './transport'
 import { MpvDemuxPolicy } from '../mpvPolicy'
 import type { DemuxPolicy } from '../policy'
@@ -46,7 +46,7 @@ export interface VffMseGlobalEngineDeps {
 }
 
 /** 创建单 SB 全局轴引擎适配器；policy 缺省用 MpvDemuxPolicy。 */
-export function createVffMseGlobalEngine(ctx: SessionContext, deps: VffMseGlobalEngineDeps = {}) {
+export function createVffMseGlobalEngine(ctx: MseContext, deps: VffMseGlobalEngineDeps = {}): EngineAdapter {
   const policy = deps.policy ?? new MpvDemuxPolicy()
 
   const state = {

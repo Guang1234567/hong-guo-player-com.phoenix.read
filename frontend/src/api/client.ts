@@ -343,6 +343,16 @@ export function toMediaUrl(path?: string): string {
   return path
 }
 
+/**
+ * buildSeekURL 把续播秒数随 URL 带给后端（?start=<秒>）；startSec<=0 时原样返回。
+ * vff 按时间戳 seek 到该秒附近关键帧；vmp4 忽略该 query，位置由元素 currentTime 表达。
+ */
+export function buildSeekURL(baseUrl: string, startSec: number): string {
+  if (!startSec || startSec <= 0) return baseUrl
+  const sep = baseUrl.includes('?') ? '&' : '?'
+  return `${baseUrl}${sep}start=${startSec.toFixed(1)}`
+}
+
 export const api = {
   status: () => request<ServerStatus>('/api/status'),
   updateSigner: (signer_url: string, signer_token = '') =>

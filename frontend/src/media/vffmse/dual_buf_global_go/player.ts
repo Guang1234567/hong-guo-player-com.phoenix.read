@@ -6,7 +6,7 @@
 
 import type { StreamOption } from '@/api/client'
 import type { BasePlayerSession } from '../../playerSession'
-import { createPlayerSession } from '../../playerSession'
+import { createPlayerSession, createMseContext } from '../../playerSession'
 import { canAttemptVffMse } from '../vffmsePlayer'
 import { createVffMseDualGlobalEngine } from '../dual_buf_global/engine'
 
@@ -15,7 +15,7 @@ const GO_PATHS = { init: 'dual_global_go_init', play: 'dual_global_go_play' }
 
 /** 纯 Go 双 SB 全局轴通路：分轨双块 + videoSb / audioSb 两条 SourceBuffer，复用全局轴引擎。 */
 export function createVffMseDualGlobalGoPlayer(video: HTMLVideoElement, stream: StreamOption): BasePlayerSession {
-  return createPlayerSession(video, stream, (ctx) =>
+  return createPlayerSession(() => createMseContext(video, stream), (ctx) =>
     createVffMseDualGlobalEngine(ctx, {
       transportPaths: GO_PATHS,
       mode: 'vffmse-dual-global-go',

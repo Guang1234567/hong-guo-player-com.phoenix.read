@@ -7,11 +7,11 @@
 //
 // 预取、淘汰窗口、重试退避、EoS 判定委托 Policy（可插拔），取字节委托 Transport。
 // 共享上下文（事件桥 / 音量 / 倍速 / 快照续播 / appendBytes 等待 updateend）复用
-// playerSession 的 createSessionContext，Engine 只补私有编排。
+// playerSession 的 createMseContext，Engine 只补私有编排。
 
-import type { SessionContext, PlayerMode } from '../../playerSession'
+import type { MseContext, PlayerMode } from '../../playerSession'
 import { waitUpdateEnd } from '../../playerSession'
-import { MseSessionUnsupportedError } from '../../playerSource'
+import { EngineAdapter, MseSessionUnsupportedError } from '../../playerSource'
 import { VffMseDualGlobalTransport, type VffMseDualGlobalPaths } from './transport'
 import type {
   VffMseDualGlobalInitResult,
@@ -93,7 +93,7 @@ export interface VffMseDualGlobalEngineDeps {
 }
 
 /** 创建双 SB 全局轴引擎适配器；policy 缺省用 MpvDemuxPolicy。 */
-export function createVffMseDualGlobalEngine(ctx: SessionContext, deps: VffMseDualGlobalEngineDeps = {}) {
+export function createVffMseDualGlobalEngine(ctx: MseContext, deps: VffMseDualGlobalEngineDeps = {}): EngineAdapter {
   const policy = deps.policy ?? new MpvDemuxPolicy()
   const transportPaths = deps.transportPaths
   const injectedSource = deps.source

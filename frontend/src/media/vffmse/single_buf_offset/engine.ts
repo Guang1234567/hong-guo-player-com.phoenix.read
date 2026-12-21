@@ -6,11 +6,11 @@
 // SourceBuffer.timestampOffset 拼回全局解码位置（片内首包微小相对偏移由解码器容错）。
 //
 // 共享上下文（事件桥 / 音量 / 倍速 / 快照续播 / appendBytes 等待 updateend）复用
-// playerSession 的 createSessionContext，Engine 只补私有编排。
+// playerSession 的 createMseContext，Engine 只补私有编排。
 
-import type { SessionContext } from '../../playerSession'
+import type { MseContext } from '../../playerSession'
 import { waitUpdateEnd } from '../../playerSession'
-import { MseSessionUnsupportedError } from '../../playerSource'
+import { EngineAdapter, MseSessionUnsupportedError } from '../../playerSource'
 import { VffMseOffsetTransport } from './transport'
 import { MpvDemuxPolicy } from '../mpvPolicy'
 import type { DemuxPolicy } from '../policy'
@@ -46,7 +46,7 @@ export interface VffMseOffsetEngineDeps {
 }
 
 /** 创建单 SB offset 引擎适配器；policy 缺省用 MpvDemuxPolicy。 */
-export function createVffMseOffsetEngine(ctx: SessionContext, deps: VffMseOffsetEngineDeps = {}) {
+export function createVffMseOffsetEngine(ctx: MseContext, deps: VffMseOffsetEngineDeps = {}): EngineAdapter {
   const policy = deps.policy ?? new MpvDemuxPolicy()
 
   const state = {

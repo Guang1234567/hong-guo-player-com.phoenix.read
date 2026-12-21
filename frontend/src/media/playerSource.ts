@@ -6,8 +6,13 @@
 
 // --- 引擎类型 ---------------------------------------------------------------
 
-/** 播放引擎类型：vffmse 后端分段 MSE（单 sb / 双 sb）/ 全局轴变体 / 纯 Go / 纯 TS。 */
+/**
+ * 播放引擎类型：直喂（vff 库 remux offset 口径 / vmp4 纯 Go 全局轴，<video>.src 直喂）；
+ * vffmse 后端分段 MSE（单 sb / 双 sb）/ 全局轴变体 / 纯 Go / 纯 TS。
+ */
 export type PlayerMode =
+  | 'vff'
+  | 'vmp4'
   | 'vffmse'
   | 'vffmse-dual'
   | 'vffmse-global'
@@ -39,10 +44,10 @@ export interface EngineAdapter {
   /**
    * 显式 seek 到指定秒。MSE 分片流里目标不在缓冲段内时，浏览器会把 currentTime 当场
    * 钳回最近可播点，因此不能靠「先赋值 currentTime 再从 seeking 事件读目标」；引擎应
-   * 直接记住目标秒、清缓冲按秒回源，待目标被新片覆盖后再拨播放头。未实现时会话层回退
-   * 到原生 currentTime 赋值（可 Range 全量流用）。
+   * 直接记住目标秒、清缓冲按秒回源，待目标被新片覆盖后再拨播放头。直喂流由适配器内部
+   * 回退原生 currentTime 赋值（可 Range 全量流用）。
    */
-  seekTo?(sec: number): void
+  seekTo(sec: number): void
   /** 释放引擎私有资源（SB / MediaSource / objectUrl / 私有监听）。 */
   cleanup(): void
 }

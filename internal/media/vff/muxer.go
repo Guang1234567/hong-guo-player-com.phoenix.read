@@ -184,7 +184,7 @@ func (m *Muxer) WriteRawPacket(pkt uintptr, inIdx int) error {
 // normalizeTimestamps 把每条输出轨的时间轴平移到从 0 起：首包时间戳作为该轨基准，
 // 后续包 pts/dts 减去基准。seek 后源侧首包往往是某个绝对时间（如 22.9s），若原样
 // 喂给 <video>，浏览器会把媒体起点认成该绝对时间，与元素 currentTime（从 0 起）对不上
-// 而卡在低 readyState。平移后每条新流本地时间从近 0 开始，全局位置由前端 streamOffsetSec
+// 而卡在低 readyState。平移后每条新流本地时间从近 0 开始，全局位置由前端 offsetSec
 // 补偿。基准按轨独立记录，保留包内 pts-dts 相对差；NOPTS/缺失时间戳的包保持不动。
 //
 // 必须在 packetRescaleTS 换算到输出流 time_base 之后调用，基准与差值同一时间基。

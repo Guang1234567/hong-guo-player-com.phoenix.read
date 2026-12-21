@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import type { Episode, StreamOption, Danmaku, RemuxRoute } from '@/api/client'
-import { formatDuration, toMediaUrl, pickRemuxRoute } from '@/api/client'
+import { formatDuration } from '@/api/client'
 import { prefsStore } from '@/stores/prefs'
 import { createPlayer } from '@/media/playerFactory'
 import type { BasePlayerSession, PlayerMode, PlaybackSnapshot } from '@/media/playerSession'
@@ -84,8 +84,6 @@ const streamError = ref('')
 const currentTime = ref(0)
 const duration = ref(0)
 const bufferedEnd = ref(0)
-// Server-side fast-seek offset when streaming uncached fMP4 with ?start=<sec>
-const streamOffsetSec = ref(0)
 
 // Progress bar scrubbing & hover preview
 const isScrubbing = ref(false)
@@ -112,7 +110,6 @@ let holdRightTimer: ReturnType<typeof setTimeout> | null = null
 let wheelResetTimer: ReturnType<typeof setTimeout> | null = null
 let wheelAccum = 0
 let wheelCooldownUntil = 0
-let pendingResumeSec = 0
 let lastTouchTapAt = 0
 let touchStartY = 0
 let touchStartX = 0
@@ -261,10 +258,11 @@ function wirePlayerEvents(slot: 0 | 1, player: BasePlayerSession, gen: number) {
 
   player.on('timeupdate', (cur, buf, dur) => {
     if (slotLoadGen[slot] !== gen || slot !== activeSlot.value) return
-    const actual = streamOffsetSec.value + cur
+    // 会话上报的时间即全局秒：片内归零路线由会话叠加 offset，组件不再补偿。
+    const actual = cur
     if (!isScrubbing.value) currentTime.value = actual
-    if (dur > 0) duration.value = Math.max(duration.value, streamOffsetSec.value + dur)
-    if (buf > 0) bufferedEnd.value = streamOffsetSec.value + buf
+    if (dur > 0) duration.value = Math.max(duration.value, dur)
+    if (buf > 0) bufferedEnd.value = buf
     emit('time-update', actual, duration.value)
     if (
       props.autoNext &&
@@ -282,7 +280,7 @@ function wirePlayerEvents(slot: 0 | 1, player: BasePlayerSession, gen: number) {
     if (slotLoadGen[slot] !== gen) return
     // 只采纳 active 槽的时长；standby 预载槽残留上一集缓冲，其 duration 事件不能把当前集时长顶高。
     if (slot !== activeSlot.value) return
-    if (d > 0) duration.value = Math.max(duration.value, streamOffsetSec.value + d)
+    if (d > 0) duration.value = Math.max(duration.value, d)
   })
 
   player.on('fatal', () => {
@@ -303,9 +301,8 @@ async function loadIntoSlot(
   const el = videoRefs.value[slot]
   if (!el) return
   const startSec = snapshot.position
-  // 整集重载场景以父组件最新暂停 prop 为准（watch 回调与 prop 更新可能有时序错位）；
-  // 热切换 / 预载槽仍用快照里的暂停态。
-  const paused = snapshot.fromReload ? props.resumePaused ?? snapshot.paused : snapshot.paused
+  // 暂停意图取自快照：整集重载快照的 paused 已由编排层按父组件 resumePaused 填好。
+  const paused = snapshot.paused
   const autoplay = !paused
   const gen = ++slotLoadGen[slot]
   slotAutoplay[slot] = autoplay
@@ -319,54 +316,9 @@ async function loadIntoSlot(
     el.muted = true
   }
 
-  // 方案 B：虚拟可寻址 MP4，原生 <video>.src 直喂；后端按需回源解密样本，不建 MSE，
-  // 浏览器按渐进 MP4 发字节 Range，原生拖动进度条。显式切换引擎时不接管，仍走工厂链路。
-  // remux 路线在 vff（ffmpeg 库）/ vmp4（纯 Go）间按偏好选择。
-  // 路线隔离：偏好 vffmse 系 MSE 通路（单 sb / 双 sb / 全局轴 ffmpeg / 纯 Go / 纯 TS）时
-  // 不被 remux 直喂接管——都走工厂 MSE 引擎，不满足条件就地报错，不回落到 vff/vmp4 直喂；
-  // 直喂分支只服务 vff / vmp4。
-  const preferVffMse =
-    prefsStore.playbackMode === 'vffmse' ||
-    prefsStore.playbackMode === 'vffmse-dual' ||
-    prefsStore.playbackMode === 'vffmse-global' ||
-    prefsStore.playbackMode === 'vffmse-dual-global' ||
-    prefsStore.playbackMode === 'vffmse-dual-global-go' ||
-    prefsStore.playbackMode === 'vffmse-dual-global-ts'
-  const remux = pickRemuxRoute(stream, prefsStore.remuxRoute)
-  if (!forceMode && !preferVffMse && remux && !stream.audio_url) {
-    const resume = startSec > 2 ? startSec : 0
-    // 时间戳模型不同，续播位置只能记一遍，避免 offset 与元素本地时间叠加翻倍：
-    //  - vff：库内 remux 用 default_base_moof，seek 后首 moof 为 base、本地时间从近 0 重排，
-    //    全局位置靠 streamOffsetSec 补偿，不再拨元素 currentTime；
-    //  - vmp4：保留全局原始 pts，元素本地 currentTime 即全局秒，offset 置 0，metadata 后拨到 resume。
-    const isVff = remux.route === 'vff'
-    el.preload = 'auto'
-    el.addEventListener('loadedmetadata', function onMeta() {
-      el.removeEventListener('loadedmetadata', onMeta)
-      if (!isVff && resume > 0 && Number.isFinite(el.duration)) el.currentTime = resume
-    })
-    // 把续播秒数随 URL 带给后端（vff 按时间戳 seek 到该秒附近关键帧）；
-    // vmp4 忽略该 query，仍由浏览器 metadata 后 currentTime 发起 Range。
-    el.src = toMediaUrl(buildSeekURL(remux.url, resume))
-    el.load()
-    slotSrc.value[slot] = `${remux.route}://${stream.token}`
-    slotMode[slot] = null
-    if (slot === activeSlot.value) {
-      streamOffsetSec.value = isVff ? resume : 0
-      currentTime.value = resume
-      bufferedEnd.value = resume
-      duration.value = props.durationHint || props.currentEpisode?.duration_seconds || 0
-      emit('mode-change', remux.route)
-      if (autoplay) {
-        el.play().catch(() => {})
-      } else {
-        isPlaying.value = false
-      }
-    }
-    return
-  }
-
-  // 工厂按偏好解析 vffmse 系 MSE 引擎；各引擎互斥。
+  // 工厂按偏好解析引擎：直喂（vff offset 口径 / vmp4 全局轴 <video>.src）与 vffmse 系 MSE 统一产出
+  // BasePlayerSession；组件只依赖会话接口，不感知具体引擎。各引擎互斥，失败就地报错，
+  // 不跨路线自动回落。
   const player = createPlayer(el, stream, forceMode)
   if (player) {
     slotPlayer[slot] = player
@@ -374,8 +326,8 @@ async function loadIntoSlot(
     wirePlayerEvents(slot, player, gen)
     try {
       if (slot === activeSlot.value) {
-        streamOffsetSec.value = 0
         currentTime.value = startSec
+        bufferedEnd.value = startSec
         duration.value = props.durationHint || props.currentEpisode?.duration_seconds || 0
       }
       await player.start(startSec)
@@ -423,7 +375,6 @@ watch(
       isBuffering.value = props.playLoading
       preloadReady.value = false
       currentTime.value = 0
-      streamOffsetSec.value = 0
       duration.value = props.durationHint || 0
       bufferedEnd.value = 0
       return
@@ -433,24 +384,34 @@ watch(
     const otherEl = videoRefs.value[other]
     const prevActive = activeSlot.value
 
+    const otherPlayer = slotPlayer[other]
+    const oldPlayer = slotPlayer[prevActive]
+
     if (slotToken.value[other] === stream.token && otherEl && otherEl.readyState >= 2) {
-      const oldEl = videoRefs.value[prevActive]
-      if (oldEl) oldEl.pause()
+      // 旧槽会话先暂停，随即 clearSlot 释放；不直接操作元素。
+      oldPlayer?.pause()
 
       activeSlot.value = other
       preloadReady.value = false
       isBuffering.value = false
-      streamOffsetSec.value = 0
       emit('mode-change', slotMode[other] ?? 'vmp4')
-      applyAudioPrefs(otherEl)
-      if (props.resumeSeconds > 2 && props.resumeSeconds < (otherEl.duration || props.durationHint || Infinity) - 3) {
-        otherEl.currentTime = props.resumeSeconds
+
+      // 音量 / 倍速走会话接口；无会话的异常兜底才回退元素偏好写入。
+      if (otherPlayer) {
+        otherPlayer.applyVolume(prefsStore.volume, prefsStore.muted)
+        otherPlayer.setRate(holdSpeedActive.value ? 2 : props.playbackRate)
       } else {
-        otherEl.currentTime = 0
+        applyAudioPrefs(otherEl)
       }
+
+      const resume =
+        props.resumeSeconds > 2 && props.resumeSeconds < (otherEl.duration || props.durationHint || Infinity) - 3
+          ? props.resumeSeconds
+          : 0
+      otherPlayer?.seekTo(resume)
       duration.value = Math.max(props.durationHint || 0, Number.isFinite(otherEl.duration) ? otherEl.duration : 0)
-      currentTime.value = otherEl.currentTime
-      otherEl.play().catch(() => {})
+      currentTime.value = resume
+      otherPlayer?.play()
 
       clearSlot(prevActive)
       if (props.currentEpisode) {
@@ -461,8 +422,6 @@ watch(
     }
 
     const resumeAt = props.resumeSeconds > 2 ? props.resumeSeconds : 0
-    pendingResumeSec = 0
-    streamOffsetSec.value = 0
     currentTime.value = resumeAt
     duration.value = props.durationHint || props.currentEpisode?.duration_seconds || 0
     bufferedEnd.value = resumeAt
@@ -470,7 +429,7 @@ watch(
     preloadReady.value = false
     clearSlot(other)
 
-    void loadIntoSlot(activeSlot.value, stream, { paused: !!props.resumePaused, position: resumeAt, fromReload: true })
+    void loadIntoSlot(activeSlot.value, stream, { paused: !!props.resumePaused, position: resumeAt })
   },
   { immediate: true },
 )
@@ -534,12 +493,8 @@ function onLoadedMetadata(slot: 0 | 1) {
   if (!el || slot !== activeSlot.value) return
   if (slotPlayer[slot]) return // 播放器实例自行驱动起播与时长
   applyAudioPrefs(el)
-  const elDur = Number.isFinite(el.duration) && el.duration > 0 ? streamOffsetSec.value + el.duration : 0
+  const elDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0
   duration.value = Math.max(props.durationHint || 0, props.currentEpisode?.duration_seconds || 0, elDur)
-  if (pendingResumeSec > 2 && pendingResumeSec < (duration.value || Infinity) - 3) {
-    el.currentTime = Math.max(0, pendingResumeSec - streamOffsetSec.value)
-  }
-  pendingResumeSec = 0
   if (!slotAutoplay[slot]) {
     // 装载意图为暂停（切路线/续播保持暂停）：就绪后不自动 play，停在首帧。
     if (slot === activeSlot.value) {
@@ -565,7 +520,7 @@ function onCanPlay(slot: 0 | 1) {
     isBuffering.value = false
     const el = videoRefs.value[slot]
     if (el && Number.isFinite(el.duration) && el.duration > 0) {
-      duration.value = Math.max(duration.value, streamOffsetSec.value + el.duration)
+      duration.value = Math.max(duration.value, el.duration)
     }
   } else if (slotToken.value[slot]) {
     preloadReady.value = true
@@ -595,15 +550,15 @@ function onTimeUpdate(slot: 0 | 1) {
   if (slot !== activeSlot.value || slotPlayer[slot]) return
   const el = videoRefs.value[slot]
   if (!el) return
-  const actual = streamOffsetSec.value + el.currentTime
+  const actual = el.currentTime
   if (!isScrubbing.value) {
     currentTime.value = actual
   }
   if (Number.isFinite(el.duration) && el.duration > 0) {
-    duration.value = Math.max(duration.value, streamOffsetSec.value + el.duration)
+    duration.value = Math.max(duration.value, el.duration)
   }
   if (el.buffered.length > 0) {
-    bufferedEnd.value = streamOffsetSec.value + el.buffered.end(el.buffered.length - 1)
+    bufferedEnd.value = el.buffered.end(el.buffered.length - 1)
   }
   emit('time-update', actual, duration.value)
 
@@ -813,101 +768,27 @@ function onProgressPointerMove(e: PointerEvent) {
   }
 }
 
-function buildSeekURL(baseUrl: string, startSec: number): string {
-  if (!startSec || startSec <= 0) return baseUrl
-  const sep = baseUrl.includes('?') ? '&' : '?'
-  return `${baseUrl}${sep}start=${startSec.toFixed(1)}`
-}
-
-function canSeekNatively(el: HTMLVideoElement, localTarget: number): boolean {
-  if (localTarget < 0) return false
-  // Check if target is within browser's advertised seekable range AND either full file is seekable
-  // (cached/clear Range stream where seekable.end covers near full duration) or already buffered.
-  let inSeekable = false
-  for (let i = 0; i < el.seekable.length; i++) {
-    if (localTarget >= el.seekable.start(i) - 0.1 && localTarget <= el.seekable.end(i) + 0.1) {
-      inSeekable = true
-      break
-    }
-  }
-  if (!inSeekable) return false
-
-  // If browser has already buffered that target timestamp in memory, seeking is instant & safe.
-  for (let i = 0; i < el.buffered.length; i++) {
-    if (localTarget >= el.buffered.start(i) - 0.1 && localTarget <= el.buffered.end(i) - 0.15) {
-      return true
-    }
-  }
-
-  // If the entire stream has a finite known duration matching seekable end (cached Range MP4),
-  // native HTTP Range seeking works across the whole video.
-  const fullSeekable =
-    Number.isFinite(el.duration) &&
-    el.duration > 0 &&
-    el.seekable.length > 0 &&
-    el.seekable.end(el.seekable.length - 1) >= el.duration - 0.5 &&
-    streamOffsetSec.value === 0
-  return fullSeekable
-}
-
 function seekTo(targetSec: number) {
   const el = activeVideo()
-  const stream = props.activeStream
-  if (!el || !stream) return
+  if (!el) return
 
   const maxT = duration.value > 0 ? Math.max(0, duration.value - 0.5) : Infinity
   const clamped = Math.min(maxT, Math.max(0, targetSec))
 
-  // MSE 播放器实例内部自行处理 seek：分片定位到目标 GOP；组件只调用统一的 seekTo，不感知具体引擎。
+  // 会话实例内部自行处理 seek（MSE 分片定位 / 直喂原生 currentTime）；组件只调用统一
+  // 的 seekTo，不感知具体引擎与时间轴口径。
   const player = slotPlayer[activeSlot.value]
   if (player) {
     player.seekTo(clamped)
-    currentTime.value = clamped
-    showHud(true)
-    return
+  } else {
+    // 无会话实例防御兜底：直喂流直接拨元素 currentTime。
+    try {
+      el.currentTime = clamped
+    } catch {
+      /* ignore */
+    }
   }
-
-  const localTarget = clamped - streamOffsetSec.value
-  if (canSeekNatively(el, localTarget)) {
-    el.currentTime = localTarget
-    currentTime.value = clamped
-    showHud(true)
-    return
-  }
-
-  // 非原生可寻址时，仅对 remux 路线（vff/vmp4）重连同路线直喂连接；不回退旧代理 play_url。
-  const curSrc = slotSrc.value[activeSlot.value]
-  const remuxRoute = /^(vff|vmp4):\/\//.exec(curSrc)?.[1] ?? null
-
-  let nextRaw: string | null = null
-  if (remuxRoute === 'vff' && stream.vff_url) {
-    // vff：库内时间戳重排、本地从近 0 起，重连按 ?start=clamped 时间戳 seek，offset 记 clamped。
-    nextRaw = clamped > 0.5 ? buildSeekURL(stream.vff_url, clamped) : stream.vff_url
-    streamOffsetSec.value = clamped
-  } else if (remuxRoute === 'vmp4' && stream.vmp4_url) {
-    // vmp4：保留全局 pts，offset 置 0；位置由元素 currentTime 表达。
-    nextRaw = stream.vmp4_url
-    streamOffsetSec.value = 0
-    el.addEventListener('loadedmetadata', function onMeta() {
-      el.removeEventListener('loadedmetadata', onMeta)
-      if (Number.isFinite(el.duration)) el.currentTime = clamped
-    })
-  }
-  if (!nextRaw) return
-
-  const wasPaused = el.paused
-  // 重建前先销毁当前播放器实例，避免后台继续拉流
-  destroyPlayer(activeSlot.value)
   currentTime.value = clamped
-  bufferedEnd.value = clamped
-  isBuffering.value = true
-  const nextUrl = toMediaUrl(nextRaw)
-  slotSrc.value[activeSlot.value] = `${remuxRoute}://${stream.token}`
-  el.src = nextUrl
-  el.load()
-  if (!wasPaused) {
-    el.play().catch(() => {})
-  }
   showHud(true)
 }
 
@@ -925,9 +806,8 @@ function onProgressPointerLeave() {
 }
 
 function seekRelative(deltaSec: number) {
-  const el = activeVideo()
-  if (!el) return
-  const base = streamOffsetSec.value + el.currentTime
+  const p = slotPlayer[activeSlot.value]
+  const base = p ? p.getPosition() : activeVideo()?.currentTime ?? 0
   seekTo(base + deltaSec)
   showToast(deltaSec > 0 ? `快进 ${deltaSec}s` : `快退 ${Math.abs(deltaSec)}s`)
 }
@@ -1155,12 +1035,12 @@ function onKeyup(e: KeyboardEvent) {
 }
 
 function getCurrentTime(): number {
-  const el = activeVideo()
-  if (el) return streamOffsetSec.value + el.currentTime
+  const p = slotPlayer[activeSlot.value]
+  if (p) return p.getPosition()
   return currentTime.value || 0
 }
 
-/** 当前激活槽位所用引擎（无实例时为 null，表示原生标签直喂兜底）。 */
+/** 当前激活槽位所用引擎模式。 */
 function currentMode(): PlayerMode | null {
   return slotMode[activeSlot.value]
 }
@@ -1193,17 +1073,13 @@ function switchEngine(mode: PlayerMode): void {
     void document.exitPictureInPicture().catch(() => {})
   }
 
-  // 拆除旧实例前先采集感知快照：暂停/播放意图 + 播放位置。
-  // 倍速、音量/静音由 loadIntoSlot 内的 applyAudioPrefs 按偏好恢复；缓冲/解密会话不恢复。
+  // 拆除旧实例前先采集感知快照：暂停/播放意图 + 播放位置。位置走会话 getPosition，
+  // 片内归零路线由会话叠加 offset；倍速、音量/静音由 loadIntoSlot 的 applyAudioPrefs 恢复。
   const oldEl = videoRefs.value[slot]
-  // 快照位置必须按全局感知口径合成：vff 直喂会话元素本地时间从近 0 重排、全局位置靠
-  // streamOffsetSec 补偿；裸取 el.currentTime 会漏掉 offset，切到 MSE 时被带回近 0 起播。
+  const oldPosition = current ? current.getPosition() : currentTime.value
   const snapshot: PlaybackSnapshot = {
     paused: oldEl ? oldEl.paused : false,
-    position:
-      oldEl && Number.isFinite(oldEl.currentTime) && oldEl.currentTime > 0
-        ? streamOffsetSec.value + oldEl.currentTime
-        : Math.max(0, currentTime.value),
+    position: Number.isFinite(oldPosition) ? Math.max(0, oldPosition) : Math.max(0, currentTime.value),
   }
   // 先释放旧实例（中止在途请求、关闭 MSE、解绑事件），再重建
   destroyPlayer(slot)

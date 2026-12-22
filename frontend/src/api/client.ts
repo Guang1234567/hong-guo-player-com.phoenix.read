@@ -100,8 +100,14 @@ export interface DanmakuResponse {
 }
 
 export interface Suggestion {
+  /** 搜索框展示文本。 */
   text: string
+  /** 直达目标：word_type=2 时为 series_id；其余为搜索词或合集/分类 id。 */
   keyword?: string
+  /**
+   * 上游 word_type：2=单部剧集直达（series_id）；1=通用词/合集；4=题材分类。
+   * 另有演员类（actor_name/short_play_actor）本批未出现。
+   */
   kind?: number
 }
 

@@ -97,6 +97,23 @@ function submitSearch(term?: string) {
   libraryStore.addSearchTerm(kw)
   router.push({ path: '/search', query: { q: kw } })
 }
+
+// 直达判定：仅 word_type=2（单部剧集，short_play_name/title）直达播放页，
+// keyword 即 series_id。其余类别回落搜索列表：
+//   1=通用词 common_query / 合集 album；4=分类 short_play_category；
+//   演员类 actor_name/short_play_actor 本批未出现。
+// 注意：纯数字不能作为直达依据——合集/分类的 keyword 同样是数字。
+function pickSuggestion(s: Suggestion) {
+  const kw = (s.keyword || '').trim()
+  if (s.kind === 2 && /^\d{6,}$/.test(kw)) {
+    showDropdown.value = false
+    query.value = s.text
+    router.push(`/watch/${kw}`)
+    return
+  }
+  // 非剧集回落搜索：keyword 可能是合集/分类 id 或哈希串，不适合当查询，用展示文本检索。
+  submitSearch(s.text)
+}
 </script>
 
 <template>
@@ -151,7 +168,7 @@ function submitSearch(term?: string) {
               :key="idx"
               type="button"
               class="suggest-item"
-              @click="submitSearch(s.keyword || s.text)"
+              @click="pickSuggestion(s)"
             >
               <Search :size="13" class="muted-icon" />
               <span>{{ s.text }}</span>

@@ -129,37 +129,71 @@ func extractFallbackAPI(raw []byte) string {
 
 // resolveFallbackPlayback 用内嵌签名地址请求 fplay，切换 codec_type=3，解析为
 // model.Playback。签名参数全部保留；请求不携带登录态（Cookie / token / Authorization）。
+// fallbackCodecCands 是全档 ByteVC2 时依次尝试的编码参数组合。参照端
+// （hongguo-android 0.7.25）顺序：codec_type=1 + force_codec=h264 → h265/HEVC；
+// codec_type=0 + force_codec=h264 → 旧兼容参数；codec_type=3 → bytevc1。
+// 实测只改 codec_type 不加 force_codec，上游仍回 bytevc2。
+var fallbackCodecCands = []struct{ codecType, forceCodec string }{
+	{codecType: "1", forceCodec: "h264"},
+	{codecType: "0", forceCodec: "h264"},
+	{codecType: "3", forceCodec: ""},
+}
+
 func resolveFallbackPlayback(ctx context.Context, hc *http.Client, rawURL, episodeID string) (*model.Playback, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || !allowedFallbackAPIURL(u) {
 		return nil, errors.New("media: invalid fallback_api url")
 	}
-	q := u.Query()
-	q.Set("codec_type", "3")
-	u.RawQuery = q.Encode()
+	var lastErr error
+	for _, c := range fallbackCodecCands {
+		q := u.Query()
+		q.Set("codec_type", c.codecType)
+		if c.forceCodec != "" {
+			q.Set("force_codec", c.forceCodec)
+		} else {
+			q.Del("force_codec")
+		}
+		u.RawQuery = q.Encode()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Del("Cookie")
-	req.Header.Del("x-tt-token")
-	req.Header.Del("Authorization")
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/json")
+		req.Header.Del("Cookie")
+		req.Header.Del("x-tt-token")
+		req.Header.Del("Authorization")
 
-	resp, err := hc.Do(req)
-	if err != nil {
-		return nil, err
+		resp, err := hc.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("media: fallback_api HTTP %d", resp.StatusCode)
+			continue
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		resp.Body.Close()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		pb, err := parseFallbackPlaybackBody(body, episodeID)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if hasDecodableStream(pb) {
+			return pb, nil
+		}
+		lastErr = errors.New("media: fallback streams still undecodable")
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("media: fallback_api HTTP %d", resp.StatusCode)
+	if lastErr == nil {
+		lastErr = errors.New("media: fallback playback unavailable")
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return nil, err
-	}
-	return parseFallbackPlaybackBody(body, episodeID)
+	return nil, lastErr
 }
 
 // allowedFallbackAPIURL 只放行 https 字节系 VOD 域名，避免签名地址被改成任意端点。

@@ -263,3 +263,19 @@ func TestParseFallbackVideoModelAllEncrypted(t *testing.T) {
 		t.Fatalf("key material: %q", pb.KeyMaterial)
 	}
 }
+
+func TestFallbackCodecCandidatesOrder(t *testing.T) {
+	want := [][2]string{
+		{"1", "h264"},
+		{"0", "h264"},
+		{"3", ""},
+	}
+	if len(fallbackCodecCands) != len(want) {
+		t.Fatalf("candidates count = %d, want %d", len(fallbackCodecCands), len(want))
+	}
+	for i, c := range fallbackCodecCands {
+		if c.codecType != want[i][0] || c.forceCodec != want[i][1] {
+			t.Fatalf("candidate %d = (%q, %q), want (%q, %q)", i, c.codecType, c.forceCodec, want[i][0], want[i][1])
+		}
+	}
+}

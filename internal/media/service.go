@@ -234,7 +234,7 @@ func NewService(cfg Config) (*Service, error) {
 	}
 
 	s.vmp4 = vmp4.NewManager(s, filepath.Join(cfg.CacheDir, "vmp4", "cache"), cfg.MaxCacheMB*1024*1024)
-	s.vff = vff.NewManager(s, vffDllDir(ffmpegPath))
+	s.vff = vff.NewManager(s, vffDllDir(ffmpegPath), filepath.Join(cfg.CacheDir, "vff", "cache"))
 	logger.Printf("vff dll dir : %s", s.vff.DllDir())
 	s.vffmse = vffmse.NewManager(s, vffDllDir(ffmpegPath))
 	s.vffSingleGlobal = single_buf_global.NewManager(s.vffmse)
@@ -403,6 +403,7 @@ func (s *Service) ClearCache() error {
 	}
 	if s.vff != nil {
 		s.vff.CloseAll()
+		s.vff.ClearDiskCache()
 	}
 	if s.vffmse != nil {
 		s.vffmse.CloseAll()
@@ -1257,6 +1258,7 @@ func (s *Service) cleanupLoop() {
 		}
 		if s.vff != nil {
 			s.vff.PruneIdle()
+			s.vff.EvictDisk(s.maxCacheBytes)
 		}
 		if s.vffmse != nil {
 			s.vffmse.PruneIdle()

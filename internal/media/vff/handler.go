@@ -2,8 +2,6 @@ package vff
 
 import (
 	"net/http"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/ffmpeg_binding"
@@ -22,6 +20,23 @@ func (m *Manager) ServeSource(w http.ResponseWriter, r *http.Request, src Source
 	start := time.Now()
 	m.backend.Logf("vff req episode=%s range=%s", src.EpisodeID, r.Header.Get("Range"))
 
+	// B1 落盘缓存就绪：整集已 remux 落盘，后端按静态文件回 206 字节 Range，
+	// 浏览器原生 seek，不再经库内 remux。
+	if mp4, ok := m.ready(src); ok {
+		m.backend.Logf("vff cache hit episode=%s file=%s", src.EpisodeID, mp4)
+		m.serveFile(w, r, mp4)
+		return
+	}
+
+	// 未就绪：单飞等待整集落盘缓存；成功直接回静态文件，失败回退现有库内 remux 直喂。
+	if mp4, err := m.ensureCached(r.Context(), src); err == nil {
+		m.backend.Logf("vff cache built episode=%s file=%s", src.EpisodeID, mp4)
+		m.serveFile(w, r, mp4)
+		return
+	} else {
+		m.backend.Logf("vff build cached episode=%s: %v (fallback to direct remux)", src.EpisodeID, err)
+	}
+
 	se, err := m.Session(src)
 	if err != nil {
 		m.backend.Logf("vff open session episode=%s: %v", src.EpisodeID, err)
@@ -36,20 +51,10 @@ func (m *Manager) ServeSource(w http.ResponseWriter, r *http.Request, src Source
 		return
 	}
 
-	// 起点定位，优先级：
-	//  1. 前端续播带的 ?start=<秒>：直接按时间戳 seek 到该秒附近关键帧（不依赖锚点表）；
-	//  2. 浏览器字节 Range（bytes=L-）：查本次锚点对照表得最近关键帧的展示时间再 seek；
-	//  3. 从头播放：新会话本就在开头，无需复位。
-	// mov demuxer + http 不支持 BYTE seek（返回 EINVAL），统一走锚点/秒数的时间戳定位；
+	// 起点定位：浏览器字节 Range（bytes=L-）查本次锚点对照表，得最近关键帧的展示时间再
+	// seek；mov demuxer + http 不支持 BYTE seek（返回 EINVAL），走锚点时间戳定位；
 	// 无锚点、时间戳缺失或 seek 失败则保持当前位置顺序读。
-	startSec := parseStartSec(r)
-	switch {
-	case startSec > 0:
-		if err := se.SeekSeconds(startSec); err != nil {
-			m.backend.Logf("vff seekStart episode=%s sec=%.2f: %v (fallback to current position)",
-				src.EpisodeID, startSec, err)
-		}
-	case rng.valid && rng.lo > 0:
+	if rng.valid && rng.lo > 0 {
 		if a, ok := se.Anchors().lookupEntry(int64(rng.lo)); ok && a.ptsUs >= 0 {
 			seekSec := float64(a.ptsUs) / binding.TimeBase
 			if err := se.SeekSeconds(seekSec); err != nil {
@@ -92,18 +97,4 @@ func (m *Manager) ServeSource(w http.ResponseWriter, r *http.Request, src Source
 	}
 	m.backend.Logf("vff remux done episode=%s anchors=%d outPos=%d",
 		src.EpisodeID, mux.anchors.len(), mux.OutPos())
-}
-
-// parseStartSec 解析 URL 查询参数 start=<秒>，用于切路线/重播时从指定位置续播；
-// 缺失、非法或为负时返回 0（表示从头开始）。
-func parseStartSec(r *http.Request) float64 {
-	raw := strings.TrimSpace(r.URL.Query().Get("start"))
-	if raw == "" {
-		return 0
-	}
-	v, err := strconv.ParseFloat(raw, 64)
-	if err != nil || v < 0 {
-		return 0
-	}
-	return v
 }

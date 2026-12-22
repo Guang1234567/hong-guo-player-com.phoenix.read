@@ -42,12 +42,34 @@ type Muxer struct {
 	// 从 0 起，seek 后不再携带源侧绝对时间，对齐前端 vff 的本地时间模型。
 	baseTs []int64
 
+	// movFlags 注入给 mp4 muxer 的 movflags 私有选项。落盘与直喂兜底都走 fMP4 分片：
+	// 直喂沿用 binding.MovFlags（frag_keyframe+empty_moov+default_base_moof）；落盘去掉
+	// empty_moov，init 段写正常 moov。空串表示 muxer 默认渐进口径（moov 尾部回填，要求
+	// 输出 AVIO 可 seek，当前自定义 AVIO 不支持，仅作选项保留、暂不使用）。
+	movFlags string
+	// normalizeTS 是否把每轨时间戳平移到从 0 起。落盘完整文件保留包内原始 PTS/DTS，
+	// 不再归零；直喂兜底通路仍按本地时间模型归零。
+	normalizeTS bool
+
 	closed bool
 }
 
+// MuxerOption 封装器可选配置。
+type MuxerOption func(*Muxer)
+
+// WithMovFlags 覆盖 movflags 私有选项；空串表示用 muxer 默认渐进口径。
+func WithMovFlags(flags string) MuxerOption {
+	return func(m *Muxer) { m.movFlags = flags }
+}
+
+// WithNormalizeTS 开关每轨时间戳归零平移；默认开启（直喂本地时间模型）。
+func WithNormalizeTS(n bool) MuxerOption {
+	return func(m *Muxer) { m.normalizeTS = n }
+}
+
 // NewMuxer 基于已打开的 Demuxer 构建输出封装器：复制输入视频/音频轨为 fMP4，
-// 封装字节经 AVIO 回调写入 w。调用方用完必须 Close。
-func NewMuxer(dem *binding.Demuxer, w io.Writer) (*Muxer, error) {
+// 封装字节经 AVIO 回调写入 w。调用方用完必须 Close。选项默认 fMP4 分片口径 + 时间戳归零。
+func NewMuxer(dem *binding.Demuxer, w io.Writer, opts ...MuxerOption) (*Muxer, error) {
 	b := dem.Lib()
 	inCtx := (*binding.AvFormatContext)(unsafe.Pointer(dem.Ctx()))
 
@@ -59,11 +81,16 @@ func NewMuxer(dem *binding.Demuxer, w io.Writer) (*Muxer, error) {
 	}
 
 	m := &Muxer{
-		b:        b,
-		outCtx:   uintptr(outCtx),
-		writer:   w,
-		mapping:  make([]int, inCtx.NbStreams),
-		inStreams: make([]uintptr, inCtx.NbStreams),
+		b:           b,
+		outCtx:      uintptr(outCtx),
+		writer:      w,
+		mapping:     make([]int, inCtx.NbStreams),
+		inStreams:   make([]uintptr, inCtx.NbStreams),
+		movFlags:    binding.MovFlags,
+		normalizeTS: true,
+	}
+	for _, opt := range opts {
+		opt(m)
 	}
 
 	// 遍历输入流，仅复制视频/音频轨（字幕等丢弃），参照官方 remux.c。
@@ -131,17 +158,20 @@ func NewMuxer(dem *binding.Demuxer, w io.Writer) (*Muxer, error) {
 	return m, nil
 }
 
-// writeHeader 注入 movflags 私有选项并写封装头（init 段）。
+// writeHeader 注入 movflags 私有选项并写封装头（init 段）。movFlags 为空时不注入，
+// 采用 mp4 muxer 默认渐进口径（当前落盘/直喂均不使用该口径）。
 func (m *Muxer) writeHeader() error {
 	var opts uintptr
-	movKey := append([]byte("movflags"), 0)
-	movVal := append([]byte(binding.MovFlags), 0)
-	if ret := m.b.DictSet(uintptr(unsafe.Pointer(&opts)), &movKey[0], &movVal[0], 0); ret < 0 {
-		return fmt.Errorf("av_dict_set movflags: ffmpeg code %d", ret)
+	if m.movFlags != "" {
+		movKey := append([]byte("movflags"), 0)
+		movVal := append([]byte(m.movFlags), 0)
+		if ret := m.b.DictSet(uintptr(unsafe.Pointer(&opts)), &movKey[0], &movVal[0], 0); ret < 0 {
+			return fmt.Errorf("av_dict_set movflags: ffmpeg code %d", ret)
+		}
+		defer m.b.DictFree(uintptr(unsafe.Pointer(&opts)))
+		runtime.KeepAlive(movKey)
+		runtime.KeepAlive(movVal)
 	}
-	defer m.b.DictFree(uintptr(unsafe.Pointer(&opts)))
-	runtime.KeepAlive(movKey)
-	runtime.KeepAlive(movVal)
 
 	if ret := m.b.WriteHeader(m.outCtx, uintptr(unsafe.Pointer(&opts))); ret < 0 {
 		return fmt.Errorf("avformat_write_header: ffmpeg code %d", ret)
@@ -171,8 +201,11 @@ func (m *Muxer) WriteRawPacket(pkt uintptr, inIdx int) error {
 		dstNum, dstDen := normTB(outSt.TBNum, outSt.TBDen)
 		m.b.PacketRescaleTS(pkt, srcNum, srcDen, dstNum, dstDen)
 	}
-	// 时间戳归零：以本轨首包为基准平移到 0 起（须在 rescale 到输出时间基之后）。
-	m.normalizeTimestamps(p, outIdx)
+	// 时间戳归零：直喂本地时间模型以本轨首包为基准平移到 0 起；落盘完整文件保留
+	// 包内原始 PTS/DTS，不再平移。
+	if m.normalizeTS {
+		m.normalizeTimestamps(p, outIdx)
+	}
 	p.Pos = -1
 
 	if ret := m.b.InterleavedWriteFrame(m.outCtx, pkt); ret < 0 {

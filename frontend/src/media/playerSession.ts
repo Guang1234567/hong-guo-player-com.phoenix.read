@@ -156,15 +156,13 @@ export interface BaseContext {
   readonly emitter: Emitter
   destroyed: boolean
   statusBound: Record<string, () => void>
-  /** 片内归零路线的全局起点补偿秒（vff offset 口径）；全局轴路线恒 0。 */
-  offsetSec: number
 
   on<K extends keyof PlayerEvents>(event: K, cb: PlayerEvents[K]): () => void
   emitStatus(status: PlayerStatus, err?: Error): void
   bridgeVideoEvents(): void
   unbridgeVideoEvents(): void
   seekTo(sec: number): void
-  /** 当前全局播放位置（秒）；片内归零路线已叠加 offsetSec。 */
+  /** 当前播放位置（秒）；元素 currentTime 即全局轴。 */
   getPosition(): number
   play(): void
   pause(): void
@@ -200,7 +198,6 @@ export function createBaseContext(video: HTMLVideoElement, stream: StreamOption)
     emitter,
     destroyed: false,
     statusBound,
-    offsetSec: 0,
 
     on(event, cb) {
       return emitter.on(event, cb)
@@ -233,16 +230,15 @@ export function createBaseContext(video: HTMLVideoElement, stream: StreamOption)
       video.addEventListener('error', onErr)
       const onMeta = () => {
         if (Number.isFinite(video.duration) && video.duration > 0) {
-          emitter.emit('duration', base.offsetSec + video.duration)
+          emitter.emit('duration', video.duration)
         }
       }
       statusBound.loadedmetadata = onMeta
       video.addEventListener('loadedmetadata', onMeta)
       const onTime = () => {
-        const off = base.offsetSec
         const bufferedEnd = video.buffered.length > 0 ? video.buffered.end(video.buffered.length - 1) : video.currentTime
         const dur = Number.isFinite(video.duration) ? video.duration : 0
-        emitter.emit('timeupdate', off + video.currentTime, off + bufferedEnd, off + dur)
+        emitter.emit('timeupdate', video.currentTime, bufferedEnd, dur)
       }
       statusBound.timeupdate = onTime
       video.addEventListener('timeupdate', onTime)
@@ -265,7 +261,7 @@ export function createBaseContext(video: HTMLVideoElement, stream: StreamOption)
     },
 
     getPosition() {
-      return base.offsetSec + video.currentTime
+      return video.currentTime
     },
 
     play() {

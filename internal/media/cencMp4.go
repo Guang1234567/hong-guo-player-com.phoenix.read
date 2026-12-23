@@ -33,30 +33,40 @@ type (
 
 // --- moov / 样本表解析（mp4ff） -------------------------------------------
 
-// ParseMoov 解析整份明文 MP4；buf 为完整文件字节。
-// 上游 parseMoov 需传入 moovStart/moovSize（从 prefix 定位 moov）；后端持有整文件，
-// 直接交给 mp4ff 解码 moov，签名相应简化。
+// ParseMoov 解析 MP4 的 moov 样本表；buf 可为完整文件字节，也可为截到 moov 末尾的
+// 前缀+补拉字节。先用 locateMoov 定位 moov 子盒，再用 mp4ff DecodeMoov 单独解码该盒，
+// 不解 mdat（按需回源场景手里只有 moov 一段）。
 func ParseMoov(buf []byte) (*ParsedMp4, error) {
-	f, err := mp4.DecodeFile(bytes.NewReader(buf), mp4.WithDecodeMode(mp4.DecModeLazyMdat))
+	moovStart, moovSize, ok := locateMoov(buf)
+	if !ok {
+		return nil, errors.New("moov box not found")
+	}
+	moovBytes := buf[moovStart : moovStart+moovSize]
+	hdr, err := mp4.DecodeHeader(bytes.NewReader(moovBytes))
 	if err != nil {
 		return nil, err
 	}
-	if f.Moov == nil {
+	moovBox, err := mp4.DecodeMoov(hdr, moovStart, bytes.NewReader(moovBytes[hdr.Hdrlen:]))
+	if err != nil {
+		return nil, err
+	}
+	moov, _ := moovBox.(*mp4.MoovBox)
+	if moov == nil {
 		return nil, errors.New("moov box not found")
 	}
 
 	out := &ParsedMp4{}
-	if f.Moov.Mvhd != nil {
-		out.MvhdTimescale = f.Moov.Mvhd.Timescale
+	if moov.Mvhd != nil {
+		out.MvhdTimescale = moov.Mvhd.Timescale
 		if out.MvhdTimescale > 0 {
-			out.DurationSec = float64(f.Moov.Mvhd.Duration) / float64(out.MvhdTimescale)
+			out.DurationSec = float64(moov.Mvhd.Duration) / float64(out.MvhdTimescale)
 		}
-		if mb, err := boxBytes(f.Moov.Mvhd); err == nil {
+		if mb, err := boxBytes(moov.Mvhd); err == nil {
 			out.MvhdBox = mb
 		}
 	}
 
-	for _, t := range f.Moov.Traks {
+	for _, t := range moov.Traks {
 		track, err := parseTrack(t)
 		if err != nil || track == nil {
 			continue

@@ -43,3 +43,4 @@ Thumbs.db
 # 发布产物
 releases/
 cmd/
+*.syso

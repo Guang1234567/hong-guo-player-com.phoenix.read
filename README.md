@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./docs/images/sea-banner-with-icon.png" alt="hong-guo-player 图标" width="100%">
+</p>
+
 # hong-guo-player-com.phoenix.read
 
 基于 **Wails3** 框架的红果短剧第三方桌面播放器。
@@ -27,11 +31,12 @@
 
 ## 核心功能
 
-播放器提供两条**直喂**路线和六条 **MSE** 路线，可在播放页下拉里随时切换；彼此之间不做自动回退。
+播放器提供三条**直喂**路线和六条 **MSE** 路线，可在播放页下拉里随时切换；彼此之间不做自动回退。
 
 | 模式标识 | 下拉选项 | 说明 |
 | --- | --- | --- |
 | `vmp4` | 后端・流式解密・pure-golang | 后端纯 Go 按需解密，拼成一个虚拟可寻址的渐进 MP4，浏览器原生 `<video>` 直接吃，按字节自己拖进度；不依赖 ffmpeg dll。 |
+| `vffgo` | 后端・独立端口直喂・pure-golang | 后端纯 Go 解密、组片，每条会话起一个独立随机端口的本地子服务，原生 `<video>.src` 直喂；不依赖 ffmpeg dll，会话结束即释放端口。 |
 | `vff` | 后端・流式解密・ffmpeg | 后端借 ffmpeg 库解密并重封装成 fMP4，同样交给浏览器原生 `<video>` 直喂；依赖 `lib/ffmpeg` dll。 |
 | `vffmse` | 前端・MSE・单 SB + 后端・ffmpeg | 后端 ffmpeg 按需出一片 fMP4，前端用 MSE 喂给播放器；音视频混装在一条缓冲（单 SB）；每片先归零，前端再按起点拼回全局时间。 |
 | `vffmse-dual` | 前端・MSE・双 SB + 后端・ffmpeg | 同样走后端 ffmpeg 出片，但视频、音频分两条缓冲（双 SB）分别喂。 |
@@ -66,6 +71,7 @@ hong-guo-player-com.phoenix.read/
 │       ├── mp4box/             # 中立 MP4 盒解析模型（vmp4 复用）
 │       ├── ffmpeg_binding/      # ffmpeg dll 懒加载 / 符号 / ABI 镜像（vff、vffmse 共用）
 │       ├── vmp4/               # 纯 Go CENC-AES-CTR 解密 + 虚拟可寻址渐进 MP4 直喂
+│       ├── vffgo/              # 纯 Go 解密 + 独立随机端口会话子服务，原生 <video>.src 直喂
 │       ├── vff/                # ffmpeg 库内解密 + remux 成 fMP4，原生 <video>.src 直喂
 │       └── vffmse/             # MSE 按需 seek 出 fMP4，前端 appendBuffer 消费
 │           ├── single_buf_offset/    # 单 SB · offset 口径（片内归零 + timestampOffset 拼轴）
@@ -78,6 +84,7 @@ hong-guo-player-com.phoenix.read/
 ├── lib/ffmpeg/                 # vff / vffmse 路线运行期 ffmpeg 9.1.0 共享库 dll（Git LFS 管理）
 └── frontend/                   # Vue3 + Vite 前端（迁移自 openhongguo-web）
     ├── src/
+    │   ├── media/direct/       # 直喂通路：vmp4 / vff / vffgo 会话与引擎
     │   └── media/vffmse/       # 前端 MSE 通路：transport / policy / engine + 六子目录
     │       ├── single_buf_offset/    # 单 SB · offset 口径
     │       ├── dual_buf_offset/      # 双 SB · offset 口径
@@ -225,6 +232,7 @@ Hong-Guo          Player        Phoenix
 | 通路 | 后端出口 |
 | --- | --- |
 | `vmp4` | `GET /api/vmp4/play/{token}`、`GET /api/vmp4/download/{token}` |
+| `vffgo` | Wails binding `OpenSession(token)` / `CloseSession(token)`；数据面独立随机端口 `http://127.0.0.1:<port>/<token>`，不挂主 mux |
 | `vff` | `GET /api/vff/play/{token}` |
 | `vffmse`（单 SB · offset） | `GET /api/vffmse/{token}/init`、`/play` |
 | `vffmse-dual`（双 SB · offset） | `GET /api/vffmse/{token}/dual_init`、`/dual_play` |
@@ -244,6 +252,7 @@ Hong-Guo          Player        Phoenix
 | 模式 | 播放方式 | 解密 · 组片侧 | 缓冲结构 | 时间轴口径 | 后端依赖 |
 | --- | --- | --- | --- | --- | --- |
 | `vmp4` | 原生 `<video>.src` 直喂渐进 MP4 | 后端纯 Go CENC-AES-CTR 解密 | 浏览器原生字节 Range | 保留全局原始 PTS | 无 ffmpeg |
+| `vffgo` | 原生 `<video>.src` 直喂渐进 MP4（独立端口会话） | 后端纯 Go CENC-AES-CTR 解密组片 | 浏览器原生字节 Range，独立随机端口子服务 | 保留全局原始 PTS | 无 ffmpeg |
 | `vff` | 原生 `<video>.src` 直喂 fMP4 | 后端 ffmpeg 库内解密 + remux | 浏览器原生直喂 | 库内 remux 重排，全局位置靠 offset 补偿 | `lib/ffmpeg` dll |
 | `vffmse` | 前端 MSE `appendBuffer` | 后端 ffmpeg demux 出片 | 单 SB（音视频混装） | offset：片内归零，前端按 DTS 拼轴 | `lib/ffmpeg` dll |
 | `vffmse-dual` | 前端 MSE `appendBuffer` | 后端 ffmpeg 出片 | 双 SB（视 / 音分轨） | offset 口径 | `lib/ffmpeg` dll |
@@ -267,5 +276,5 @@ Hong-Guo          Player        Phoenix
 ## 备注
 
 - 前端的历史、收藏等轻量状态保存在 WebView 本地存储；设备档案与媒体缓存由后端落盘到数据目录。
-- 解密与组片分两类：多数通路经后端流媒体代理完成（vff 后端 ffmpeg、vffmse 后端 ffmpeg / 纯 Go、vmp4 后端纯 Go）；`vffmse-dual-global-ts` 在浏览器前端本地解密组片，直连 CDN 取原始流。
+- 解密与组片分两类：多数通路经后端流媒体代理完成（vff 后端 ffmpeg、vffmse 后端 ffmpeg / 纯 Go、vmp4 / vffgo 后端纯 Go）；`vffmse-dual-global-ts` 在浏览器前端本地解密组片，直连 CDN 取原始流。
 - Linux 原生构建需要 GTK4 + WebKitGTK 6.0 开发库；本项目以 Windows 桌面为主要目标平台。

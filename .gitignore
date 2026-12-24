@@ -44,3 +44,4 @@ Thumbs.db
 releases/
 cmd/
 *.syso
+build/.icon-backup/

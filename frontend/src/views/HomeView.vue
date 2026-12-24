@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { api, type SeriesSummary } from '@/api/client'
 import { libraryStore } from '@/stores/history'
 import { prefetchCoverUrls } from '@/media/heicLoader'
@@ -19,6 +19,8 @@ const loading = ref(false)
 const swapping = ref(false)
 const loadingMore = ref(false)
 const error = ref('')
+const sentinel = ref<HTMLElement | null>(null)
+let observer: IntersectionObserver | null = null
 
 interface ChannelState {
   items: SeriesSummary[]
@@ -277,6 +279,30 @@ async function loadMore() {
   }
 }
 
+function maybeLoadMore() {
+  if (!hasMore.value || loadingMore.value || loading.value || !items.value.length) return
+  loadMore()
+}
+
+function ensureObserver() {
+  if (!sentinel.value) return
+  observer?.disconnect()
+  observer = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((en) => en.isIntersecting)) maybeLoadMore()
+    },
+    { root: null, rootMargin: '240px 0px', threshold: 0 },
+  )
+  observer.observe(sentinel.value)
+}
+
+watch(sentinel, ensureObserver)
+onMounted(ensureObserver)
+onBeforeUnmount(() => {
+  observer?.disconnect()
+  observer = null
+})
+
 onMounted(() => {
   void selectChannel(activeChannel.value, false)
 })
@@ -356,10 +382,13 @@ onMounted(() => {
         />
       </div>
 
-      <div v-if="hasMore" class="load-more-wrap">
-        <button class="btn" :disabled="loadingMore" @click="loadMore">
-          {{ loadingMore ? '正在加载更多…' : '加载更多' }}
-        </button>
+      <div ref="sentinel" class="list-sentinel" />
+
+      <div v-if="loadingMore" class="list-footer">
+        <span class="list-spinner" aria-label="加载中" />
+      </div>
+      <div v-else-if="!hasMore && items.length" class="list-footer list-end">
+        ------- 没有更多了 -------
       </div>
     </template>
   </div>

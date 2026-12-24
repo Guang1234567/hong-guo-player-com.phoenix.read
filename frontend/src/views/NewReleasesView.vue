@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { api, type NewRelease } from '@/api/client'
 import DramaCard from '@/components/DramaCard.vue'
 
@@ -13,6 +13,9 @@ const hasMore = ref(false)
 const loading = ref(false)
 const loadingMore = ref(false)
 const error = ref('')
+const sentinel = ref<HTMLElement | null>(null)
+let observer: IntersectionObserver | null = null
+let emptyRounds = 0
 
 function formatDateLabel(d: string): string {
   if (d.length !== 8) return d
@@ -27,6 +30,7 @@ async function loadDate(date = '', reset = true) {
     error.value = ''
     items.value = []
     cursor.value = ''
+    emptyRounds = 0
   } else {
     loadingMore.value = true
   }
@@ -39,10 +43,12 @@ async function loadDate(date = '', reset = true) {
       items.value = incoming
     } else {
       const seen = new Set(items.value.map((i) => i.series_id))
-      items.value.push(...incoming.filter((i) => !seen.has(i.series_id)))
+      const fresh = incoming.filter((i) => !seen.has(i.series_id))
+      items.value.push(...fresh)
+      emptyRounds = fresh.length === 0 ? emptyRounds + 1 : 0
     }
     cursor.value = page.cursor || ''
-    hasMore.value = Boolean(page.has_more && page.cursor)
+    hasMore.value = Boolean(page.has_more && page.cursor && emptyRounds < 2)
   } catch (e: any) {
     error.value = e?.message || '上新日历加载失败'
   } finally {
@@ -50,6 +56,30 @@ async function loadDate(date = '', reset = true) {
     loadingMore.value = false
   }
 }
+
+function maybeLoadMore() {
+  if (!hasMore.value || loadingMore.value || loading.value || !items.value.length) return
+  loadDate(activeDate.value, false)
+}
+
+function ensureObserver() {
+  if (!sentinel.value) return
+  observer?.disconnect()
+  observer = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((en) => en.isIntersecting)) maybeLoadMore()
+    },
+    { root: null, rootMargin: '240px 0px', threshold: 0 },
+  )
+  observer.observe(sentinel.value)
+}
+
+watch(sentinel, ensureObserver)
+onMounted(ensureObserver)
+onBeforeUnmount(() => {
+  observer?.disconnect()
+  observer = null
+})
 
 onMounted(() => loadDate('', true))
 </script>
@@ -102,10 +132,13 @@ onMounted(() => loadDate('', true))
         />
       </div>
 
-      <div v-if="hasMore" class="load-more-wrap">
-        <button class="btn" :disabled="loadingMore" @click="loadDate(activeDate, false)">
-          {{ loadingMore ? '正在加载…' : '加载更多' }}
-        </button>
+      <div ref="sentinel" class="list-sentinel" />
+
+      <div v-if="loadingMore" class="list-footer">
+        <span class="list-spinner" aria-label="加载中" />
+      </div>
+      <div v-else-if="!hasMore && items.length" class="list-footer list-end">
+        ------- 没有更多了 -------
       </div>
     </template>
   </div>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute } from 'vue-router'
 import { api, formatCount, type Person, type Work } from '@/api/client'
 import DramaCard from '@/components/DramaCard.vue'
@@ -15,6 +15,9 @@ const hasMore = ref(false)
 const loading = ref(false)
 const loadingMore = ref(false)
 const error = ref('')
+const sentinel = ref<HTMLElement | null>(null)
+let observer: IntersectionObserver | null = null
+let emptyRounds = 0
 
 async function loadPerson(id: string) {
   if (!id) return
@@ -23,6 +26,7 @@ async function loadPerson(id: string) {
   person.value = null
   works.value = []
   cursor.value = ''
+  emptyRounds = 0
   try {
     const [p, w] = await Promise.all([api.person(id), api.personWorks(id, '')])
     person.value = p
@@ -41,13 +45,39 @@ async function loadMore() {
   try {
     const w = await api.personWorks(userId.value, cursor.value)
     const seen = new Set(works.value.map((x) => x.series_id))
-    works.value.push(...(w.items || []).filter((x) => !seen.has(x.series_id)))
+    const fresh = (w.items || []).filter((x) => !seen.has(x.series_id))
+    works.value.push(...fresh)
+    emptyRounds = fresh.length === 0 ? emptyRounds + 1 : 0
     cursor.value = w.cursor || ''
-    hasMore.value = Boolean(w.has_more && w.cursor)
+    hasMore.value = Boolean(w.has_more && w.cursor && emptyRounds < 2)
   } finally {
     loadingMore.value = false
   }
 }
+
+function maybeLoadMore() {
+  if (!hasMore.value || loadingMore.value || loading.value || !works.value.length) return
+  loadMore()
+}
+
+function ensureObserver() {
+  if (!sentinel.value) return
+  observer?.disconnect()
+  observer = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((en) => en.isIntersecting)) maybeLoadMore()
+    },
+    { root: null, rootMargin: '240px 0px', threshold: 0 },
+  )
+  observer.observe(sentinel.value)
+}
+
+watch(sentinel, ensureObserver)
+onMounted(ensureObserver)
+onBeforeUnmount(() => {
+  observer?.disconnect()
+  observer = null
+})
 
 watch(userId, (id) => loadPerson(id), { immediate: true })
 </script>
@@ -92,10 +122,13 @@ watch(userId, (id) => loadPerson(id), { immediate: true })
             :subtitle="w.tags?.join(' · ') || (w.plays ? `${formatCount(w.plays)} 播放` : '')"
           />
         </div>
-        <div v-if="hasMore" class="load-more-wrap">
-          <button class="btn" :disabled="loadingMore" @click="loadMore">
-            {{ loadingMore ? '加载中…' : '加载更多作品' }}
-          </button>
+        <div ref="sentinel" class="list-sentinel" />
+
+        <div v-if="loadingMore" class="list-footer">
+          <span class="list-spinner" aria-label="加载中" />
+        </div>
+        <div v-else-if="!hasMore && works.length" class="list-footer list-end">
+          ------- 没有更多了 -------
         </div>
       </template>
     </template>

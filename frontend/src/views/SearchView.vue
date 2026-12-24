@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch, onMounted } from 'vue'
+import { ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, type HotSearch, type SeriesSummary } from '@/api/client'
 import { libraryStore } from '@/stores/history'
@@ -27,9 +27,14 @@ const hasMore = ref(false)
 const loading = ref(false)
 const loadingMore = ref(false)
 const error = ref('')
+// 连续两页去重后无新增，视为上游结果已耗尽（匿名接口会假报 has_more）。
+let emptyRounds = 0
 
 const hot = ref<HotSearch | null>(null)
 const hotLoading = ref(false)
+
+const sentinel = ref<HTMLElement | null>(null)
+let observer: IntersectionObserver | null = null
 
 async function loadHot() {
   if (hot.value) return
@@ -58,6 +63,7 @@ async function runSearch(q: string, reset = true) {
     error.value = ''
     items.value = []
     cursor.value = ''
+    emptyRounds = 0
   } else {
     loadingMore.value = true
   }
@@ -72,10 +78,13 @@ async function runSearch(q: string, reset = true) {
       items.value = incoming
     } else {
       const seen = new Set(items.value.map((i) => i.id))
-      items.value.push(...incoming.filter((i) => !seen.has(i.id)))
+      const fresh = incoming.filter((i) => !seen.has(i.id))
+      items.value.push(...fresh)
+      emptyRounds = fresh.length === 0 ? emptyRounds + 1 : 0
     }
     cursor.value = page.cursor || ''
-    hasMore.value = Boolean(page.has_more && page.cursor)
+    // 连续两页去重后无新增即视为耗尽，兜底上游匿名接口假报 has_more。
+    hasMore.value = Boolean(page.has_more && page.cursor && emptyRounds < 2)
   } catch (e: any) {
     error.value = e?.message || '搜索失败'
   } finally {
@@ -83,6 +92,32 @@ async function runSearch(q: string, reset = true) {
     loadingMore.value = false
   }
 }
+
+function maybeLoadMore() {
+  if (!hasMore.value || loadingMore.value || loading.value || !items.value.length) return
+  runSearch(currentQuery.value, false)
+}
+
+function ensureObserver() {
+  if (!sentinel.value) return
+  observer?.disconnect()
+  observer = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((en) => en.isIntersecting)) maybeLoadMore()
+    },
+    { root: null, rootMargin: '240px 0px', threshold: 0 },
+  )
+  observer.observe(sentinel.value)
+}
+
+watch(sentinel, ensureObserver)
+
+onMounted(ensureObserver)
+
+onBeforeUnmount(() => {
+  observer?.disconnect()
+  observer = null
+})
 
 function pickFilter(val: string) {
   activeFilter.value = val
@@ -156,10 +191,13 @@ onMounted(() => {
           />
         </div>
 
-        <div v-if="hasMore" class="load-more-wrap">
-          <button class="btn" :disabled="loadingMore" @click="runSearch(currentQuery, false)">
-            {{ loadingMore ? '正在加载…' : '加载更多' }}
-          </button>
+        <div ref="sentinel" class="list-sentinel" />
+
+        <div v-if="loadingMore" class="list-footer">
+          <span class="list-spinner" aria-label="加载中" />
+        </div>
+        <div v-else-if="!hasMore && items.length" class="list-footer list-end">
+          ------- 没有更多了 -------
         </div>
       </template>
     </template>
@@ -327,5 +365,38 @@ onMounted(() => {
   font-size: 12px;
   color: var(--text-muted);
   flex-shrink: 0;
+}
+
+.list-sentinel {
+  height: 1px;
+}
+
+.list-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 16px 0 8px;
+}
+
+.list-end {
+  color: var(--text-muted);
+  font-size: 13px;
+  letter-spacing: 0.02em;
+}
+
+.list-spinner {
+  width: 22px;
+  height: 22px;
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: list-spin 0.8s linear infinite;
+}
+
+@keyframes list-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 </style>

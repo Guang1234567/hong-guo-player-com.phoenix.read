@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, watch, onMounted, onBeforeUnmount } from 'vue'
 import { api, type FilterRow, type SeriesSummary } from '@/api/client'
 import DramaCard from '@/components/DramaCard.vue'
 
@@ -31,6 +31,9 @@ const panelLoading = ref(false)
 const loading = ref(false)
 const loadingMore = ref(false)
 const error = ref('')
+const sentinel = ref<HTMLElement | null>(null)
+let observer: IntersectionObserver | null = null
+let emptyRounds = 0
 
 async function loadPanel(genre = '') {
   panelLoading.value = true
@@ -59,6 +62,7 @@ async function loadItems(reset = true) {
     error.value = ''
     items.value = []
     cursor.value = ''
+    emptyRounds = 0
   } else {
     loadingMore.value = true
   }
@@ -69,10 +73,12 @@ async function loadItems(reset = true) {
       items.value = incoming
     } else {
       const seen = new Set(items.value.map((i) => i.id))
-      items.value.push(...incoming.filter((i) => !seen.has(i.id)))
+      const fresh = incoming.filter((i) => !seen.has(i.id))
+      items.value.push(...fresh)
+      emptyRounds = fresh.length === 0 ? emptyRounds + 1 : 0
     }
     cursor.value = page.cursor || ''
-    hasMore.value = Boolean(page.has_more && page.cursor)
+    hasMore.value = Boolean(page.has_more && page.cursor && emptyRounds < 2)
   } catch (e: any) {
     error.value = e?.message || '筛选结果加载失败'
   } finally {
@@ -104,6 +110,30 @@ function isSelected(rowKey: string, val: string): boolean {
   if (!val) return cur.length === 0
   return cur.includes(val)
 }
+
+function maybeLoadMore() {
+  if (!hasMore.value || loadingMore.value || loading.value || !items.value.length) return
+  loadItems(false)
+}
+
+function ensureObserver() {
+  if (!sentinel.value) return
+  observer?.disconnect()
+  observer = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((en) => en.isIntersecting)) maybeLoadMore()
+    },
+    { root: null, rootMargin: '240px 0px', threshold: 0 },
+  )
+  observer.observe(sentinel.value)
+}
+
+watch(sentinel, ensureObserver)
+onMounted(ensureObserver)
+onBeforeUnmount(() => {
+  observer?.disconnect()
+  observer = null
+})
 
 onMounted(async () => {
   await loadPanel('')
@@ -171,10 +201,13 @@ onMounted(async () => {
         />
       </div>
 
-      <div v-if="hasMore" class="load-more-wrap">
-        <button class="btn" :disabled="loadingMore" @click="loadItems(false)">
-          {{ loadingMore ? '正在加载…' : '加载更多' }}
-        </button>
+      <div ref="sentinel" class="list-sentinel" />
+
+      <div v-if="loadingMore" class="list-footer">
+        <span class="list-spinner" aria-label="加载中" />
+      </div>
+      <div v-else-if="!hasMore && items.length" class="list-footer list-end">
+        ------- 没有更多了 -------
       </div>
     </template>
   </div>

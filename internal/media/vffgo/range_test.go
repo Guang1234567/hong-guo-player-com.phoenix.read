@@ -3,6 +3,7 @@ package vffgo
 import (
 	"bytes"
 	"context"
+	"math"
 	"net/http/httptest"
 	"testing"
 
@@ -84,6 +85,26 @@ func zzBuildTestSession(t *testing.T) (*Manager, *vffgoSession) {
 	return mgr, se
 }
 
+// zzSeedCipherCache 把覆盖全部样本上游区间的连续密文段一次回填，对齐真实整簇回填口径。
+func zzSeedCipherCache(mgr *Manager, prefix string, se *vffgoSession) {
+	var minOff, maxOff uint64 = math.MaxUint64, 0
+	for i := range se.layout.Samples {
+		vs := &se.layout.Samples[i]
+		if vs.SrcOffset < minOff {
+			minOff = vs.SrcOffset
+		}
+		if end := vs.SrcOffset + uint64(vs.Size); end > maxOff {
+			maxOff = end
+		}
+	}
+	raw := make([]byte, maxOff-minOff)
+	for i := range se.layout.Samples {
+		vs := &se.layout.Samples[i]
+		copy(raw[vs.SrcOffset-minOff:], bytes.Repeat([]byte{byte(vs.SampleIdx + 1)}, int(vs.Size)))
+	}
+	mgr.cache.PutCipher(prefix, int64(minOff), raw)
+}
+
 func TestZZVffgoRangeStaticSegments(t *testing.T) {
 	mgr, se := zzBuildTestSession(t)
 	ctx := context.Background()
@@ -128,12 +149,8 @@ func TestZZVffgoRangePayload(t *testing.T) {
 	src := se.source
 	prefix := flowPrefix(src)
 
-	// 预置每个样本明文到内存缓存，避免回源；明文按样本可识别填充。
-	for i := range se.layout.Samples {
-		vs := &se.layout.Samples[i]
-		data := bytes.Repeat([]byte{byte(vs.SampleIdx + 1)}, int(vs.Size))
-		mgr.cache.Put(prefix, *vs, data)
-	}
+	// 预置每个样本密文到内存缓存，避免回源；密文按样本可识别填充（fake dec 为 nil，原样返回）。
+	zzSeedCipherCache(mgr, prefix, se)
 
 	payBase := se.PayloadBase()
 	// 取 payload 前 30 字节，应落在前 1~2 个样本内。
@@ -172,11 +189,7 @@ func TestZZVffgoStreamRangeMatchesRead(t *testing.T) {
 	ctx := context.Background()
 	src := se.source
 	prefix := flowPrefix(src)
-	for i := range se.layout.Samples {
-		vs := &se.layout.Samples[i]
-		data := bytes.Repeat([]byte{byte(vs.SampleIdx + 1)}, int(vs.Size))
-		mgr.cache.Put(prefix, *vs, data)
-	}
+	zzSeedCipherCache(mgr, prefix, se)
 
 	total := se.TotalBytes()
 	body, err := se.readRange(ctx, mgr, 0, total-1)

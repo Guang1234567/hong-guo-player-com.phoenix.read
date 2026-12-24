@@ -15,78 +15,86 @@ func testSrc(series, episode, def, codec, key string) Source {
 	}
 }
 
-func testSample(track string, idx int) VirtualSample {
-	return VirtualSample{Track: track, SampleIdx: idx}
+func testSample(track string, idx int, offset, size uint64) VirtualSample {
+	return VirtualSample{Track: track, SampleIdx: idx, SrcOffset: offset, Size: uint32(size)}
 }
 
-func TestZZVffgoCacheMemHit(t *testing.T) {
+// 单段回填后样本应命中缓存，返回密文与回填字节一致；二次访问仍命中。
+func TestZZVffgoCacheChunkHit(t *testing.T) {
 	c := newVffgoCache(t.TempDir(), 1<<20)
 	src := testSrc("s1", "e1", "720p", "h264", "key-1")
 	prefix := flowPrefix(src)
-	vs := testSample("video", 0)
 	payload := []byte("sample-payload-001")
-	c.Put(prefix, vs, payload)
+	vs := testSample("video", 0, 0, uint64(len(payload)))
+	c.PutCipher(prefix, 0, payload)
 
-	plain, hits := c.Collect(prefix, []VirtualSample{vs})
+	cipher, hits := c.CollectCipher(prefix, []VirtualSample{vs})
 	if hits[0] != srcMem {
-		t.Fatal("memory miss after Put")
+		t.Fatal("memory miss after PutCipher")
 	}
-	if !bytes.Equal(plain[0], payload) {
-		t.Fatalf("first=%q", plain[0])
+	if !bytes.Equal(cipher[0], payload) {
+		t.Fatalf("first=%q", cipher[0])
 	}
 
-	plain, hits = c.Collect(prefix, []VirtualSample{vs})
+	cipher, hits = c.CollectCipher(prefix, []VirtualSample{vs})
 	if hits[0] != srcMem {
 		t.Fatal("second memory miss")
 	}
-	if !bytes.Equal(plain[0], payload) {
-		t.Errorf("second=%q", plain[0])
+	if !bytes.Equal(cipher[0], payload) {
+		t.Errorf("second=%q", cipher[0])
 	}
 }
 
-// PutBatch 跨多段一次性回填后，各段样本都应命中。
-func TestZZVffgoCachePutBatch(t *testing.T) {
+// 一整段密文回填覆盖多个样本后，各样本都应从 chunk 命中并切出正确片段。
+func TestZZVffgoCachePutCipherBatch(t *testing.T) {
 	c := newVffgoCache(t.TempDir(), 1<<20)
 	src := testSrc("s", "e", "720p", "h264", "key-1")
 	prefix := flowPrefix(src)
 
-	idxs := []int{0, 1, 256, 257, 512}
-	items := make([]VirtualSample, len(idxs))
-	plains := make([][]byte, len(idxs))
-	for i, idx := range idxs {
-		items[i] = testSample("video", idx)
-		plains[i] = []byte("batch-" + string(rune(idx)))
+	raw := make([]byte, 140)
+	for i := range raw {
+		raw[i] = byte(i)
 	}
-	c.PutBatch(prefix, items, plains)
+	// 样本落在 [100,140)、[150,190)、[180,220)，整段从 100 起回填 140B。
+	c.PutCipher(prefix, 100, raw)
 
-	plain, hits := c.Collect(prefix, items)
-	for i := range idxs {
+	items := []VirtualSample{
+		testSample("video", 0, 100, 40),
+		testSample("video", 1, 150, 40),
+		testSample("video", 2, 180, 40),
+	}
+	cipher, hits := c.CollectCipher(prefix, items)
+	for i, vs := range items {
 		if hits[i] != srcMem {
-			t.Errorf("idx %d miss after PutBatch", idxs[i])
+			t.Errorf("sample %d miss after PutCipher", i)
 			continue
 		}
-		if !bytes.Equal(plain[i], plains[i]) {
-			t.Errorf("idx %d payload=%q want %q", idxs[i], plain[i], plains[i])
+		want := raw[vs.SrcOffset-100 : vs.SrcOffset-100+uint64(vs.Size)]
+		if !bytes.Equal(cipher[i], want) {
+			t.Errorf("sample %d payload=%q want %q", i, cipher[i], want)
 		}
 	}
 }
 
-// PutBatch 混音视频轨时，两轨样本必须各自落桶、不能串。
-func TestZZVffgoCachePutBatchMixedTrack(t *testing.T) {
+// 不分轨：同流 video/audio 样本按上游偏移落同一 chunk 桶，互不覆盖。
+func TestZZVffgoCacheMixedTrack(t *testing.T) {
 	c := newVffgoCache(t.TempDir(), 1<<20)
 	src := testSrc("s", "e", "720p", "h264", "key-1")
 	prefix := flowPrefix(src)
 
-	items := []VirtualSample{testSample("video", 0), testSample("audio", 0)}
-	plains := [][]byte{[]byte("v-plain"), []byte("a-plain")}
-	c.PutBatch(prefix, items, plains)
+	raw := bytes.Repeat([]byte("y"), 100)
+	c.PutCipher(prefix, 100, raw)
 
-	plain, hits := c.Collect(prefix, items)
-	if hits[0] != srcMem || !bytes.Equal(plain[0], []byte("v-plain")) {
-		t.Errorf("video track leaked: %v %q", hits[0], plain[0])
+	items := []VirtualSample{
+		testSample("video", 0, 100, 40),
+		testSample("audio", 0, 150, 40),
 	}
-	if hits[1] != srcMem || !bytes.Equal(plain[1], []byte("a-plain")) {
-		t.Errorf("audio track leaked: %v %q", hits[1], plain[1])
+	cipher, hits := c.CollectCipher(prefix, items)
+	if hits[0] != srcMem || !bytes.Equal(cipher[0], raw[:40]) {
+		t.Errorf("video leaked: %v %q", hits[0], cipher[0])
+	}
+	if hits[1] != srcMem || !bytes.Equal(cipher[1], raw[50:90]) {
+		t.Errorf("audio leaked: %v %q", hits[1], cipher[1])
 	}
 }
 
@@ -97,46 +105,67 @@ func TestZZVffgoCacheFlowIsolation(t *testing.T) {
 	srcA := testSrc("s", "e", "720p", "h264", "key-A")
 	srcB := testSrc("s", "e", "1080p", "h264", "key-B")
 	prefixA, prefixB := flowPrefix(srcA), flowPrefix(srcB)
-	vs := testSample("video", 0)
-	c.Put(prefixA, vs, []byte("A-plain"))
+	vs := testSample("video", 0, 0, 10)
+	c.PutCipher(prefixA, 0, []byte("A-cipher-0"))
 
-	plainB, hitsB := c.Collect(prefixB, []VirtualSample{vs})
+	cipherB, hitsB := c.CollectCipher(prefixB, []VirtualSample{vs})
 	if hitsB[0] == srcMem {
-		t.Error("different definition/key must not hit A's samples")
+		t.Error("different definition/key must not hit A's chunks")
 	}
-	if plainB[0] != nil {
-		t.Errorf("leaked plain from another flow: %q", plainB[0])
+	if cipherB[0] != nil {
+		t.Errorf("leaked cipher from another flow: %q", cipherB[0])
 	}
 
-	// 同身份再次取 A 仍命中。
-	if plainA, hitsA := c.Collect(prefixA, []VirtualSample{vs}); hitsA[0] != srcMem || !bytes.Equal(plainA[0], []byte("A-plain")) {
+	if cipherA, hitsA := c.CollectCipher(prefixA, []VirtualSample{vs}); hitsA[0] != srcMem || !bytes.Equal(cipherA[0], []byte("A-cipher-0")) {
 		t.Error("A flow should still hit")
 	}
 }
 
-// LRU 按整段淘汰：超内存上限后最久未用的段先被回收。
-func TestZZVffgoCacheSegmentLRU(t *testing.T) {
-	// 内存上限 100B，水位 80B；每样本 30B。
+// LRU 按整 chunk 淘汰：超内存上限后最久未用的 chunk 先被回收。
+func TestZZVffgoCacheChunkLRU(t *testing.T) {
+	// 内存上限 100B，水位 80B；每段 30B。
 	c := newVffgoCache(t.TempDir(), 100)
 	src := testSrc("s", "e", "720p", "h264", "key-1")
 	prefix := flowPrefix(src)
 
-	// idx 0 / 256 / 512 分属三个不同段。
-	for _, idx := range []int{0, 256, 512} {
-		c.Put(prefix, testSample("video", idx), bytes.Repeat([]byte("a"), 30))
+	// 偏移 0 / 40000 / 80000 / 120000 分属四个不同 chunk（chunkSize 32KiB）。
+	for _, off := range []uint64{0, 40000, 80000, 120000} {
+		c.PutCipher(prefix, int64(off), bytes.Repeat([]byte("a"), 30))
 	}
-	// 再补一段，触发淘汰。
-	c.Put(prefix, testSample("video", 768), bytes.Repeat([]byte("d"), 30))
 
-	_, hits := c.Collect(prefix, []VirtualSample{
-		testSample("video", 0),
-		testSample("video", 768),
+	_, hits := c.CollectCipher(prefix, []VirtualSample{
+		testSample("video", 0, 0, 30),
+		testSample("video", 3, 120000, 30),
 	})
 	if hits[0] == srcMem {
-		t.Error("oldest segment 0 should have been evicted")
+		t.Error("oldest chunk 0 should have been evicted")
 	}
 	if hits[1] != srcMem {
-		t.Error("newest segment 768 should still be cached")
+		t.Error("newest chunk 120000 should still be cached")
+	}
+}
+
+// 样本横跨 chunk 边界时，读取侧应跨 chunk 拼回完整连续密文。
+func TestZZVffgoCacheCrossChunk(t *testing.T) {
+	c := newVffgoCache(t.TempDir(), 1<<20)
+	src := testSrc("s", "e", "720p", "h264", "key-1")
+	prefix := flowPrefix(src)
+
+	// 样本从 chunk 边界 32768 之前 68 字节开始，跨两个 chunk，共 100B。
+	const off = uint64(vffgoChunkSize - 68)
+	raw := make([]byte, 100)
+	for i := range raw {
+		raw[i] = byte(i)
+	}
+	c.PutCipher(prefix, int64(off), raw)
+
+	vs := testSample("video", 0, off, 100)
+	cipher, hits := c.CollectCipher(prefix, []VirtualSample{vs})
+	if hits[0] != srcMem {
+		t.Fatal("cross-chunk sample miss")
+	}
+	if !bytes.Equal(cipher[0], raw) {
+		t.Fatalf("cross-chunk reassemble len=%d want %d", len(cipher[0]), len(raw))
 	}
 }
 

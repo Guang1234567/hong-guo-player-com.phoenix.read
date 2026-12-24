@@ -72,18 +72,38 @@ func sliceSampleRange(raw []byte, baseStart, offset, size uint64) ([]byte, error
 	return raw[rel : rel+size], nil
 }
 
-// samplesPlain 批量取一组样本的解密明文。先查二级缓存，命中直接复用；未命中样本
-// 按上游源偏移聚簇，簇间受限并发、每簇一次 Range 取回整段密文，本地逐样本切片解密并
-// 回填缓存，把冷启动时的 N 次串行上游往返压缩为少量簇请求。同区间并发簇经 singleflight
-// 合并到一次回源，其余等待首取者的密文段复用。
+// decryptSample 逐样本解密；dec 为 nil（不加密）或样本无 IV 时原样返回密文。
+func decryptSample(dec Decryptor, cipher []byte, vs VirtualSample) ([]byte, error) {
+	if dec != nil && len(vs.IV) > 0 {
+		return dec.Decrypt(cipher, vs.IV, vs.Subs)
+	}
+	return cipher, nil
+}
+
+// samplesPlain 批量取一组样本的解密明文。先查密文 chunk 缓存：命中取密文后逐样本
+// 解密；未命中样本按上游源偏移聚簇，簇间受限并发、每簇一次 Range 取回整段密文，
+// 整段密文落 chunk 槽后本地逐样本切片解密返回。同区间并发簇经 singleflight 合并到
+// 一次回源，其余等待首取者的密文段复用。
 func (m *Manager) samplesPlain(ctx context.Context, src Source, vs []VirtualSample) ([][]byte, error) {
 	stat := sourceStatFromCtx(ctx)
 	var missing []vffgoMiss
 
 	prefix := flowPrefix(src)
-	plain, hits := m.cache.Collect(prefix, vs)
+	ciphers, hits := m.cache.CollectCipher(prefix, vs)
+
+	dec, err := m.backend.Decryptor(src.KeyHex)
+	if err != nil {
+		return nil, err
+	}
+
+	plain := make([][]byte, len(vs))
 	for i := range vs {
 		if hits[i] == srcMem {
+			p, err := decryptSample(dec, ciphers[i], vs[i])
+			if err != nil {
+				return nil, err
+			}
+			plain[i] = p
 			stat.add(srcMem)
 		} else {
 			missing = append(missing, vffgoMiss{i, vs[i]})
@@ -93,40 +113,25 @@ func (m *Manager) samplesPlain(ctx context.Context, src Source, vs []VirtualSamp
 		return plain, nil
 	}
 
-	dec, err := m.backend.Decryptor(src.KeyHex)
-	if err != nil {
-		return nil, err
-	}
-
 	// 聚簇：vs 按源偏移升序排列；相邻样本首尾相接或间隙 <= 阈值并入同簇。
 	clusters := clusterMisses(missing, vffgoClusterGap)
 
-	// fillCluster 从已回源的密文段切片解密簇内样本，回填缓存与结果切片；
-	// 返回首个切片 / 解密错误。各 goroutine 写入 plain 的下标互不重叠，无需互斥。
+	// fillCluster 把整簇密文落 chunk 槽，再切片解密簇内样本；各 goroutine 写入
+	// plain 的下标互不重叠，无需互斥。
 	fillCluster := func(cl []vffgoMiss, raw []byte, base int64) error {
-		var items []VirtualSample
-		var plains [][]byte
+		m.cache.PutCipher(prefix, base, raw)
 		for _, mm := range cl {
 			slice, err := sliceSampleRange(raw, uint64(base), mm.vs.SrcOffset, uint64(mm.vs.Size))
 			if err != nil {
 				return err
 			}
-			var sample []byte
-			if dec != nil && len(mm.vs.IV) > 0 {
-				p, err := dec.Decrypt(slice, mm.vs.IV, mm.vs.Subs)
-				if err != nil {
-					return err
-				}
-				sample = p
-			} else {
-				sample = slice
+			sample, err := decryptSample(dec, slice, mm.vs)
+			if err != nil {
+				return err
 			}
 			plain[mm.i] = sample
 			stat.add(srcCDN)
-			items = append(items, mm.vs)
-			plains = append(plains, sample)
 		}
-		m.cache.PutBatch(prefix, items, plains)
 		return nil
 	}
 

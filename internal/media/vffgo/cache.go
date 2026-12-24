@@ -8,39 +8,43 @@ import (
 	"sync"
 )
 
-// 段包二级内存缓存（纯内存，磁盘 .bin 骨架已停用）。
+// 密文字节 chunk 二级内存缓存（纯内存，磁盘 .bin 骨架已停用）。
 //
 // 组织分两层：
-//   - 外层 LRU 按流身份分桶，键 = series/episode/definition/codec/keyHex/track，
-//     避免同集多清晰度 / 不同密钥的样本串缓存。
-//   - 内层 LRU 按样本编号段组织，段键 = sampleIdx / vffgoSegSamples；
-//     段内 vffgoSegSamples 个独立槽位，各存一份明文样本，样本不可跨段。
+//   - 外层 LRU 按流身份分桶，键 = series/episode/definition/codec/keyHex，
+//     避免同集多清晰度 / 不同密钥的密文串缓存。不分 track：样本按上游全局
+//     SrcOffset 寻址，音视频偏移天然不撞号。
+//   - 内层 LRU 按固定字节段组织，chunk 键 = SrcOffset / vffgoChunkSize；
+//     entry 存该区间内已回源到的上游密文（未解密），lo/hi 记录 chunk 内
+//     有效字节区间，支持部分回填与交叠合并。
 //
-// 段是批量收集与 LRU 淘汰的最小单元：命中段一次性收集段内所需样本，
-// 淘汰时整段回收。缓存的是解密后明文，命中路径不再走 AES 解密。
+// 缓存的是密文原始字节：命中路径仍须逐样本解密（IV/Subs 样本级），本层只省
+// 回源 Range。chunk 是固定字节边界，样本为变长字节区间，跨 chunk 样本由
+// 读取侧拼连续密文缓冲。
 
 const (
-	// vffgoSegSamples 每个编号段容纳的样本槽位数。
-	vffgoSegSamples = 256
-	// vffgoMemMaxBytes 内存软上限；一集明文样本通常数 MB，这里预留多集余量。
-	vffgoMemMaxBytes = 256 << 20
+	// vffgoChunkSize 固定字节段大小。
+	vffgoChunkSize = 32 << 10 // 32 KiB
+	// vffgoMemMaxBytes 内存软上限；真机单集回填约 4 MB，32 MiB 约驻留 7~8 集，
+	// 超线后按外层流 LRU + 内层 chunk LRU 淘汰。
+	vffgoMemMaxBytes = 32 << 20
 	// vffgoMemWatermark 内存超上限后淘汰到该比例。
 	vffgoMemWatermark = 80
 )
 
-// vffgoSegment 一个样本编号段：定长槽位独立存放明文样本。
-type vffgoSegment struct {
-	idx   int64
-	slots [vffgoSegSamples]*[]byte
-	bytes int64 // 段内明文字节总量
-	count int   // 已回填样本数
+// vffgoChunk 一个固定字节段：存该区间内已回源到的上游密文。
+type vffgoChunk struct {
+	idx   int64  // SrcOffset / chunkSize
+	lo, hi int    // chunk 内有效字节区间 [lo, hi)
+	data  []byte // 原始上游密文（未解密）
+	bytes int64
 	elem  *list.Element
 }
 
-// vffgoFlow 一条流的一轨：外层桶，内层挂该流的编号段 LRU。
+// vffgoFlow 一条流的外层桶：内层挂该流的 chunk LRU。
 type vffgoFlow struct {
 	key       string
-	segs      map[int64]*vffgoSegment
+	chunks    map[int64]*vffgoChunk
 	inner     *list.List
 	usedBytes int64
 	elem      *list.Element
@@ -55,6 +59,7 @@ type vffgoCache struct {
 	flows     map[string]*vffgoFlow
 	outer     *list.List
 	usedBytes int64
+	diag      *vffgoDiag
 }
 
 func newVffgoCache(root string, diskMaxBytes int64) *vffgoCache {
@@ -68,6 +73,7 @@ func newVffgoCache(root string, diskMaxBytes int64) *vffgoCache {
 		diskMax: diskMaxBytes,
 		flows:   make(map[string]*vffgoFlow),
 		outer:   list.New(),
+		diag:    newVffgoDiag(),
 	}
 }
 
@@ -88,7 +94,7 @@ func vffgoSafeID(s string) string {
 }
 
 // flowPrefix 流身份前缀：series/episode/definition/codec/keyHex 五段不变身份清洗拼接。
-// 一批样本共享同一前缀，只在入口算一次；轨段由 flowKey 追加，避免逐样本重复清洗五段。
+// 一批样本共享同一前缀，只在入口算一次。
 func flowPrefix(src Source) string {
 	return fmt.Sprintf("%s/%s/%s/%s/%s",
 		vffgoSafeID(src.SeriesID),
@@ -99,153 +105,163 @@ func flowPrefix(src Source) string {
 	)
 }
 
-// flowKey 在前缀后追加轨段，得到外层流桶完整键。
-func flowKey(prefix, track string) string {
-	return prefix + "/" + vffgoSafeID(track)
-}
-
-// Collect 批量取一批样本明文。prefix 为该批共享的流身份前缀（见 flowPrefix）。
-// 返回与 vs 等长的 plain 与命中来源：命中槽位 plain 为明文、hits 为 srcMem；未命中 plain 为 nil、hits 为 srcMiss。
-func (c *vffgoCache) Collect(prefix string, vs []VirtualSample) (plain [][]byte, hits []cacheSource) {
-	plain = make([][]byte, len(vs))
+// CollectCipher 判定 vs 各样本的密文是否已被 chunk 完整覆盖。
+// 全覆盖：返回拼接好的连续密文，hits=srcMem；任一 chunk 缺口：整样本记 srcMiss，
+// ciphers[i]=nil。样本级整样本命中，不做部分命中。
+func (c *vffgoCache) CollectCipher(prefix string, vs []VirtualSample) (ciphers [][]byte, hits []cacheSource) {
+	ciphers = make([][]byte, len(vs))
 	hits = make([]cacheSource, len(vs))
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// 句柄复用对齐 PutBatch：连续同轨复用流桶，连续同段复用段句柄；换轨清空段句柄，
-	// 段不能跨轨共享。flow 即使为 nil 也缓存，避免同轨连续样本重复查 flows map。
-	var lastTrack string
-	var lastFlow *vffgoFlow
-	var lastSegIdx int64 = -1
-	var lastSeg *vffgoSegment
+	flow := c.flows[prefix]
+	if flow == nil {
+		warm := c.diag.isFlowWarmMiss(prefix)
+		for i := range vs {
+			hits[i] = srcMiss
+			if warm {
+				c.diag.warmMiss.Add(1)
+			}
+		}
+		c.diag.collectMiss.Add(int64(len(vs)))
+		return
+	}
+
 	for i := range vs {
-		track := vs[i].Track
-		if track != lastTrack {
-			lastFlow = c.flows[flowKey(prefix, track)]
-			lastTrack = track
-			lastSeg, lastSegIdx = nil, -1
-		}
-		flow := lastFlow
-		if flow == nil {
+		off := vs[i].SrcOffset
+		size := uint64(vs[i].Size)
+		if size == 0 {
 			hits[i] = srcMiss
+			c.diag.collectMiss.Add(1)
 			continue
 		}
-		segIdx := int64(vs[i].SampleIdx / vffgoSegSamples)
-		if segIdx != lastSegIdx {
-			lastSeg = flow.segs[segIdx]
-			lastSegIdx = segIdx
+		idxStart := int64(off / vffgoChunkSize)
+		idxEnd := int64((off + size - 1) / vffgoChunkSize)
+
+		// 先只做覆盖判定，缺口即整样本 miss，不预分配缓冲。
+		covered := true
+		for idx := idxStart; idx <= idxEnd; idx++ {
+			chunkStart := uint64(idx) * vffgoChunkSize
+			ch := flow.chunks[idx]
+			if ch == nil {
+				c.diag.isWarmMiss(prefix, idx)
+				covered = false
+				break
+			}
+			sLo := max(off, chunkStart)
+			sHi := min(off+size, chunkStart+vffgoChunkSize)
+			if relLo, relHi := int(sLo-chunkStart), int(sHi-chunkStart); relLo < ch.lo || relHi > ch.hi {
+				c.diag.isWarmMiss(prefix, idx)
+				covered = false
+				break
+			}
 		}
-		seg := lastSeg
-		if seg == nil {
+		if !covered {
 			hits[i] = srcMiss
+			c.diag.collectMiss.Add(1)
 			continue
 		}
-		p := seg.slots[vs[i].SampleIdx%vffgoSegSamples]
-		if p == nil {
-			hits[i] = srcMiss
-			continue
+
+		// 全覆盖：跨 chunk 拼出连续密文缓冲。
+		cipher := make([]byte, size)
+		pos := off
+		for idx := idxStart; idx <= idxEnd; idx++ {
+			chunkStart := uint64(idx) * vffgoChunkSize
+			ch := flow.chunks[idx]
+			sLo := max(off, chunkStart)
+			sHi := min(off+size, chunkStart+vffgoChunkSize)
+			relLo := int(sLo - chunkStart)
+			n := sHi - sLo
+			srcOff := relLo - ch.lo
+			copy(cipher[pos-off:pos-off+n], ch.data[srcOff:srcOff+int(n)])
+			pos += n
+			c.diag.forgetEvicted(prefix, idx)
+			c.touchChunkLocked(flow, ch)
 		}
-		plain[i] = *p
+		ciphers[i] = cipher
 		hits[i] = srcMem
+		c.diag.collectHit.Add(1)
 		c.touchFlowLocked(flow)
-		c.touchSegLocked(flow, seg)
 	}
 	return
 }
 
-// Put 回填一个样本明文到所属段槽位；覆盖旧样本时先扣减旧字节。prefix 为流身份前缀。
-func (c *vffgoCache) Put(prefix string, vs VirtualSample, plainData []byte) {
-	if len(plainData) == 0 {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	flow := c.flowFor(prefix, vs.Track)
-	seg := c.segFor(flow, vs.SampleIdx)
-	c.putSlot(flow, seg, vs, plainData)
-}
-
-// PutBatch 批量回填一簇已解密样本：流句柄按 Track 复用、段句柄按段复用，
-// 避免逐样本重复查 flows / segs 与重复拼流身份键。簇内样本可能混轨（音视频按偏移交错），
-// 换轨必须重取流桶。解密须在锁外完成。
-func (c *vffgoCache) PutBatch(prefix string, items []VirtualSample, plains [][]byte) {
-	if len(items) == 0 {
+// PutCipher 把一段从 base 起的上游密文按 chunk 落槽。已有 chunk 分三情形：
+// 全覆盖保留旧字节仅刷新 LRU；交叠/相邻合并 lo/hi；不相交以最新回填替换。
+// 解密须在锁外完成；本方法只落密文。
+func (c *vffgoCache) PutCipher(prefix string, base int64, raw []byte) {
+	if len(raw) == 0 || base < 0 {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	var lastTrack string
-	var lastFlow *vffgoFlow
-	var lastSegIdx int64 = -1
-	var lastSeg *vffgoSegment
-	for i := range items {
-		if len(plains[i]) == 0 {
-			continue
+	flow := c.flowFor(prefix)
+	c.diag.putCalls.Add(1)
+	pos := base
+	rem := raw
+	cs := int64(vffgoChunkSize)
+	for len(rem) > 0 {
+		idx := int64(pos / cs)
+		lo := int(pos % cs)
+		take := min(int(cs)-lo, len(rem))
+		hi := lo + take
+		slice := rem[:take]
+
+		ch := flow.chunks[idx]
+		var overlap int
+		if ch == nil {
+			cp := make([]byte, take)
+			copy(cp, slice)
+			ch = &vffgoChunk{idx: idx, lo: lo, hi: hi, data: cp, bytes: int64(take)}
+			flow.chunks[idx] = ch
+			ch.elem = flow.inner.PushFront(ch)
+			flow.usedBytes += int64(take)
+			c.usedBytes += int64(take)
+		} else {
+			if ovLo, ovHi := max(lo, ch.lo), min(hi, ch.hi); ovHi > ovLo {
+				overlap = ovHi - ovLo
+			}
+			switch {
+			case lo >= ch.lo && hi <= ch.hi:
+				// 已全覆盖：保留旧字节，仅刷新 LRU。
+			default:
+				// 交叠或同 chunk 内不相交：扩展缓冲，旧段原样保留、新段写入，
+				// 区间空洞留零；不相交也不覆盖同 chunk 的其他已回填样本。
+				newLo := min(lo, ch.lo)
+				newHi := max(hi, ch.hi)
+				merged := make([]byte, newHi-newLo)
+				copy(merged[ch.lo-newLo:], ch.data)
+				copy(merged[lo-newLo:], slice)
+				delta := int64(len(merged) - len(ch.data))
+				ch.lo, ch.hi, ch.data = newLo, newHi, merged
+				ch.bytes = int64(len(merged))
+				flow.usedBytes += delta
+				c.usedBytes += delta
+			}
+			c.touchChunkLocked(flow, ch)
 		}
-		track := items[i].Track
-		if lastFlow == nil || track != lastTrack {
-			lastFlow = c.flowFor(prefix, track)
-			lastTrack = track
-			lastSeg, lastSegIdx = nil, -1
-		}
-		segIdx := int64(items[i].SampleIdx / vffgoSegSamples)
-		if lastSeg == nil || segIdx != lastSegIdx {
-			lastSeg = c.segFor(lastFlow, items[i].SampleIdx)
-			lastSegIdx = segIdx
-		}
-		c.putSlot(lastFlow, lastSeg, items[i], plains[i])
+		c.diag.putBytesOver.Add(int64(overlap))
+		c.diag.putBytesNew.Add(int64(take - overlap))
+		c.diag.forgetEvicted(prefix, idx)
+		c.touchFlowLocked(flow)
+		c.evictLocked()
+
+		pos += int64(take)
+		rem = rem[take:]
 	}
 }
 
-// flowFor 取或建外层流桶（调用方须已持锁）。prefix 为流身份前缀。
-func (c *vffgoCache) flowFor(prefix string, track string) *vffgoFlow {
-	key := flowKey(prefix, track)
-	flow := c.flows[key]
+// flowFor 取或建外层流桶（调用方须已持锁）。
+func (c *vffgoCache) flowFor(prefix string) *vffgoFlow {
+	flow := c.flows[prefix]
 	if flow == nil {
-		flow = &vffgoFlow{key: key, segs: make(map[int64]*vffgoSegment), inner: list.New()}
-		c.flows[key] = flow
+		flow = &vffgoFlow{key: prefix, chunks: make(map[int64]*vffgoChunk), inner: list.New()}
+		c.flows[prefix] = flow
 		flow.elem = c.outer.PushFront(flow)
 	}
 	return flow
-}
-
-// segFor 取或建流内编号段（调用方须已持锁）。
-func (c *vffgoCache) segFor(flow *vffgoFlow, sampleIdx int) *vffgoSegment {
-	segIdx := int64(sampleIdx / vffgoSegSamples)
-	seg := flow.segs[segIdx]
-	if seg == nil {
-		seg = &vffgoSegment{idx: segIdx}
-		flow.segs[segIdx] = seg
-		seg.elem = flow.inner.PushFront(seg)
-	}
-	return seg
-}
-
-// putSlot 把明文写入给定流/段槽位，复用句柄、不再查表；覆盖旧样本先扣减旧字节（调用方须已持锁）。
-func (c *vffgoCache) putSlot(flow *vffgoFlow, seg *vffgoSegment, vs VirtualSample, plainData []byte) {
-	slot := vs.SampleIdx % vffgoSegSamples
-	if old := seg.slots[slot]; old != nil {
-		size := int64(len(*old))
-		seg.bytes -= size
-		flow.usedBytes -= size
-		c.usedBytes -= size
-	} else {
-		seg.count++
-	}
-
-	cp := make([]byte, len(plainData))
-	copy(cp, plainData)
-	seg.slots[slot] = &cp
-	size := int64(len(cp))
-	seg.bytes += size
-	flow.usedBytes += size
-	c.usedBytes += size
-
-	c.touchFlowLocked(flow)
-	c.touchSegLocked(flow, seg)
-	c.evictLocked()
 }
 
 func (c *vffgoCache) touchFlowLocked(flow *vffgoFlow) {
@@ -255,31 +271,32 @@ func (c *vffgoCache) touchFlowLocked(flow *vffgoFlow) {
 	c.outer.MoveToFront(flow.elem)
 }
 
-func (c *vffgoCache) touchSegLocked(flow *vffgoFlow, seg *vffgoSegment) {
-	if head := flow.inner.Front(); head == nil || head.Value == seg {
+func (c *vffgoCache) touchChunkLocked(flow *vffgoFlow, ch *vffgoChunk) {
+	if head := flow.inner.Front(); head == nil || head.Value == ch {
 		return
 	}
-	flow.inner.MoveToFront(seg.elem)
+	flow.inner.MoveToFront(ch.elem)
 }
 
-// evictLocked 超内存上限时按 LRU 整段淘汰：先剔最久未用流的最旧段，回落至水位线。
+// evictLocked 超内存上限时按 LRU 整 chunk 淘汰：先剔最久未用流的最旧 chunk，回落至水位线。
 func (c *vffgoCache) evictLocked() {
 	limit := c.memMax * vffgoMemWatermark / 100
 	for c.usedBytes > c.memMax && c.outer.Len() > 0 {
 		flow := c.outer.Back().Value.(*vffgoFlow)
 
-		var seg *vffgoSegment
+		var ch *vffgoChunk
 		if flow.inner.Len() > 0 {
-			seg = flow.inner.Back().Value.(*vffgoSegment)
+			ch = flow.inner.Back().Value.(*vffgoChunk)
 		}
-		if seg == nil {
+		if ch == nil {
 			// 空流桶直接摘除。
 			c.outer.Remove(flow.elem)
 			delete(c.flows, flow.key)
 			continue
 		}
 
-		c.removeSegLocked(flow, seg)
+		c.diag.markEvicted(flow.key, ch.idx, ch.bytes)
+		c.removeChunkLocked(flow, ch)
 		if flow.inner.Len() == 0 {
 			c.outer.Remove(flow.elem)
 			delete(c.flows, flow.key)
@@ -290,17 +307,19 @@ func (c *vffgoCache) evictLocked() {
 	}
 }
 
-func (c *vffgoCache) removeSegLocked(flow *vffgoFlow, seg *vffgoSegment) {
-	delete(flow.segs, seg.idx)
-	flow.inner.Remove(seg.elem)
-	for _, p := range seg.slots {
-		if p != nil {
-			size := int64(len(*p))
-			seg.bytes -= size
-			flow.usedBytes -= size
-			c.usedBytes -= size
-		}
-	}
+func (c *vffgoCache) removeChunkLocked(flow *vffgoFlow, ch *vffgoChunk) {
+	delete(flow.chunks, ch.idx)
+	flow.inner.Remove(ch.elem)
+	flow.usedBytes -= ch.bytes
+	c.usedBytes -= ch.bytes
+}
+
+// diagSnapshot 汇总诊断计数 + 当前驻留字节与流桶数（诊断用，锁保护）。
+func (c *vffgoCache) diagSnapshot() string {
+	c.mu.Lock()
+	used, flows := c.usedBytes, len(c.flows)
+	c.mu.Unlock()
+	return fmt.Sprintf("%s used=%dB flows=%d", c.diag.snapshot(), used, flows)
 }
 
 // Clear 清空全部内存缓存。
@@ -310,6 +329,7 @@ func (c *vffgoCache) Clear() {
 	c.flows = make(map[string]*vffgoFlow)
 	c.outer = list.New()
 	c.usedBytes = 0
+	c.diag.clearEvicted()
 }
 
 // evictDisk 磁盘缓存已停用；保留空实现兼容 Manager.EvictDisk 调用。

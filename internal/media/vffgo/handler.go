@@ -39,6 +39,10 @@ func (m *Manager) ServeSource(w http.ResponseWriter, r *http.Request, src Source
 	// 本次请求的样本来源计数，经 ctx 传到批量取明文链路；响应头与访问日志据此打印命中层级。
 	ctx, stat := WithVffgoSourceStat(r.Context())
 
+	logDiag := func() {
+		m.backend.Logf("vffgo cache diag episode=%s %s", src.EpisodeID, m.cacheDiag())
+	}
+
 	w.Header().Set("Content-Type", "video/mp4")
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Cache-Control", "private, max-age=1800")
@@ -53,6 +57,7 @@ func (m *Manager) ServeSource(w http.ResponseWriter, r *http.Request, src Source
 		if err := se.writeFull(ctx, w, m); err != nil {
 			m.backend.Logf("vffgo response full stream failed (episode=%s): %v", src.EpisodeID, err)
 		}
+		logDiag()
 		return
 	}
 
@@ -67,6 +72,7 @@ func (m *Manager) ServeSource(w http.ResponseWriter, r *http.Request, src Source
 		if err := se.streamRange(ctx, w, m, rng.lo, total-1); err != nil {
 			m.backend.Logf("vffgo stream failed (episode=%s): %v", src.EpisodeID, err)
 		}
+		logDiag()
 		return
 	}
 
@@ -87,4 +93,5 @@ func (m *Manager) ServeSource(w http.ResponseWriter, r *http.Request, src Source
 	w.Header().Set("X-vffgo-Cache", stat.String())
 	w.WriteHeader(http.StatusPartialContent)
 	_, _ = w.Write(body)
+	logDiag()
 }

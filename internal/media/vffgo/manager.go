@@ -77,6 +77,7 @@ func (m *Manager) buildSession(ctx context.Context, src Source) (*vffgoSession, 
 	moov := BuildProgressiveMoov(parsed, layout)
 	m.backend.Logf("vffgo session build episode=%s samples=%d moov=%dB %s",
 		src.EpisodeID, len(layout.Samples), len(moov), time.Since(buildStart).Round(time.Millisecond))
+	m.backend.Logf("vffgo layout diag episode=%s %s", src.EpisodeID, layoutSampleDiag(layout.Samples))
 	return &vffgoSession{
 		source:  src,
 		parsed:  parsed,
@@ -108,4 +109,9 @@ func (m *Manager) EvictDisk() { m.cache.evictDisk() }
 // Logf 转发内核日志打点，供外壳在不接触私有 backend 的前提下记录。
 func (m *Manager) Logf(format string, args ...any) {
 	m.backend.Logf(format, args...)
+}
+
+// cacheDiag 返回缓存层诊断计数快照，供访问日志评估 chunkSize 与淘汰命中率。
+func (m *Manager) cacheDiag() string {
+	return m.cache.diagSnapshot()
 }

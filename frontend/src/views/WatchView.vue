@@ -22,6 +22,7 @@ import { runtimeStore } from '@/stores/runtime'
 import SeamlessPlayer from '@/components/SeamlessPlayer.vue'
 import type { PlayerMode } from '@/media/playerSession'
 import { canAttemptDualGlobalTs } from '@/media/vffmse/dual_buf_global_ts/player'
+import { canAttemptVffgo } from '@/media/direct/vffgo/player'
 import DramaCard from '@/components/DramaCard.vue'
 import {
   Bookmark,
@@ -173,15 +174,20 @@ const canSwitchRemux = computed(
 const canVffMse = computed(() => !!activeStream.value?.vffmse_url)
 // 纯 TS 本地组片双 SB 全局轴：资格基于直连上游 URL，不依赖 vffmse_url 后端会话。
 const canVffMseTs = computed(() => canAttemptDualGlobalTs(activeStream.value as StreamOption | null))
+// vffgo 独立端口直喂：binding OpenSession(stream.token) 建会话，资格基于直喂口径 + 流上 token。
+const canVffgo = computed(
+  () => !!activeStream.value && canAttemptVffgo(activeStream.value),
+)
 // vffmse 系 MSE 通路：单 sb / 双 sb / 单 sb 全局轴 / 双 sb 全局轴（ffmpeg / pure-go / pure-ts）。
 const VFFMSE_MODES: PlaybackMode[] = ['vffmse', 'vffmse-dual', 'vffmse-global', 'vffmse-dual-global', 'vffmse-dual-global-go', 'vffmse-dual-global-ts']
 const isVffMseMode = (m: string): boolean => VFFMSE_MODES.includes(m as PlaybackMode)
 /** 统一下拉取值：MSE/代理引擎模式（PlaybackMode）或后端直喂路线（RemuxRoute）。 */
 type RouteChoice = PlaybackMode
 // 任意一条可切换路线具备时显示统一路线下拉。
-const canSwitchRoute = computed(() => canSwitchRemux.value || canVffMse.value || canVffMseTs.value)
+const canSwitchRoute = computed(() => canSwitchRemux.value || canVffMse.value || canVffMseTs.value || canVffgo.value)
 // 统一下拉当前值：选中 vffmse 系 MSE 模式且该模式资格具备时取对应模式，否则取直喂 remux 偏好。
 const activeRoute = computed<RouteChoice>(() => {
+  if (prefsStore.playbackMode === 'vffgo') return canVffgo.value ? 'vffgo' : prefsStore.remuxRoute
   if (!isVffMseMode(prefsStore.playbackMode)) return prefsStore.remuxRoute
   if (prefsStore.playbackMode === 'vffmse-dual-global-ts') {
     return canVffMseTs.value ? prefsStore.playbackMode : prefsStore.remuxRoute
@@ -215,8 +221,20 @@ function switchRoute(route: RouteChoice) {
     switchToMse(route as PlaybackMode)
     return
   }
-  // 从 MSE 切回直喂时复位为直喂路线偏好，避免工厂优先选 vffmse 压制直喂。
-  if (isVffMseMode(prefsStore.playbackMode)) {
+  // vffgo 独立端口直喂：写入 playbackMode 偏好后重建当前集，保留播放位置。
+  if (route === 'vffgo') {
+    if (prefsStore.playbackMode === 'vffgo') return
+    prefsStore.playbackMode = 'vffgo'
+    if (currentEpisode.value) {
+      const pausedNow = playerRef.value?.isPaused() ?? false
+      resumeSeconds.value = playerRef.value?.getCurrentTime() || 0
+      resumePaused.value = pausedNow
+      selectEpisode(currentEpisode.value, true)
+    }
+    return
+  }
+  // 从 MSE / vffgo 切回直喂时复位为直喂路线偏好，避免工厂优先选 MSE / vffgo 压制直喂。
+  if (isVffMseMode(prefsStore.playbackMode) || prefsStore.playbackMode === 'vffgo') {
     prefsStore.playbackMode = route as RemuxRoute
   }
   switchRemuxRoute(route as RemuxRoute)
@@ -224,12 +242,13 @@ function switchRoute(route: RouteChoice) {
 
 // 切换 remux 路线（vff ffmpeg 库 / vmp4 纯 Go）：写入偏好后重建当前集，保留播放位置。
 function switchRemuxRoute(route: RemuxRoute) {
-  // 当前实际会话：vffmse 系四条通路为 MSE 引擎，直喂路线下 currentMode 为 null。
+  // 当前实际会话：vffmse 系为 MSE 引擎、vffgo 为独立端口直喂会话，普通 remux 直喂下 currentMode 为 null。
   const curMode = playerRef.value?.currentMode() ?? null
   const onMse = curMode !== null && isVffMseMode(curMode)
-  // 仅当「当前已是同一直喂路线」才跳过；从 MSE 切来即便 remuxRoute 偏好值
-  // 相同（默认 vmp4）也要强制重建直喂，否则旧 MSE blob 会话不会被拆除。
-  const alreadyOnRoute = !onMse && prefsStore.remuxRoute === route
+  const onVffgo = curMode === 'vffgo'
+  // 仅当「当前已是同一直喂路线」才跳过；从 MSE / vffgo 切来即便 remuxRoute 偏好值
+  // 相同（默认 vmp4）也要强制重建直喂，否则旧 MSE blob / vffgo listener 会话不会被拆除。
+  const alreadyOnRoute = !onMse && !onVffgo && prefsStore.remuxRoute === route
   if (alreadyOnRoute) return
   prefsStore.remuxRoute = route
   if (currentEpisode.value) {
@@ -663,6 +682,7 @@ onBeforeUnmount(() => {
                 @change="switchRoute(($event.target as HTMLSelectElement).value as RouteChoice)"
               >
                 <option v-if="activeStream?.vmp4_url" value="vmp4">后端・流式解密・pure-golang</option>
+                <option v-if="canVffgo" value="vffgo">后端・独立端口直喂・pure-golang (vffgo)</option>
                 <option v-if="activeStream?.vff_url" value="vff">后端・流式解密・ffmpeg</option>
                 <option v-if="canVffMseTs" value="vffmse-dual-global-ts">前端・MSE・双 SB・全局轴 + 前端・本地解密・pure-TS</option>
                 <option v-if="activeStream?.vffmse_url" value="vffmse-dual-global-go">前端・MSE・双 SB・全局轴 + 后端・流式解密・pure-golang</option>

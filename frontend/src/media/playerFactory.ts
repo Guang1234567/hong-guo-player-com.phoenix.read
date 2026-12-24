@@ -9,6 +9,7 @@ import { pickRemuxRoute } from '@/api/client'
 import { prefsStore } from '@/stores/prefs'
 import { canAttemptVff, createVffPlayer } from './direct/vff/player'
 import { canAttemptVmp4, createVmp4Player } from './direct/vmp4/player'
+import { canAttemptVffgo, createVffgoPlayer } from './direct/vffgo/player'
 import { canAttemptVffMse } from './vffmse/vffmsePlayer'
 import { createVffMseOffsetPlayer } from './vffmse/single_buf_offset/player'
 import { createVffMseDualOffsetPlayer } from './vffmse/dual_buf_offset/player'
@@ -37,6 +38,11 @@ function resolveMode(stream: StreamOption): PlayerMode | null {
     return canAttemptVffMse(stream) ? m : null
   }
 
+  // vffgo：binding 建会话的独立随机端口直喂通路，钥匙取 stream.token（不读 vffgo_url）。
+  if (prefsStore.playbackMode === 'vffgo') {
+    return canAttemptVffgo(stream) ? 'vffgo' : null
+  }
+
   // 非 vffmse 偏好：评估直喂（vff 库 remux offset 口径 / vmp4 纯 Go 全局轴）。
   const remux = pickRemuxRoute(stream, prefsStore.remuxRoute)
   return remux ? remux.route : null
@@ -59,6 +65,9 @@ export function createPlayer(
   }
   if (mode === 'vmp4' && canAttemptVmp4(stream)) {
     return createVmp4Player(video, stream)
+  }
+  if (mode === 'vffgo' && canAttemptVffgo(stream)) {
+    return createVffgoPlayer(video, stream)
   }
   if (mode === 'vffmse' && canAttemptVffMse(stream)) {
     return createVffMseOffsetPlayer(video, stream)

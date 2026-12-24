@@ -4,6 +4,7 @@ import type { RemuxRoute } from '@/api/client'
 /** 播放模式：后端 remux 直喂路线（vff/vmp4）或前端 MSE 引擎通路。旧 proxy/direct MSE 兜底已移除。 */
 export type PlaybackMode =
   | RemuxRoute
+  | 'vffgo'
   | 'vffmse'
   | 'vffmse-dual'
   | 'vffmse-global'
@@ -58,6 +59,7 @@ function loadPrefs(): PlayerPrefs {
       playbackMode:
         parsed.playbackMode === 'vff' ||
         parsed.playbackMode === 'vmp4' ||
+        parsed.playbackMode === 'vffgo' ||
         parsed.playbackMode === 'vffmse' ||
         parsed.playbackMode === 'vffmse-dual' ||
         parsed.playbackMode === 'vffmse-global' ||

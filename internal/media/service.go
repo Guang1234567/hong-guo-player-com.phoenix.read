@@ -28,6 +28,7 @@ import (
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vffmse/dual_buf_offset"
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vffmse/single_buf_global"
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vffmse/single_buf_offset"
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vffgo"
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/vmp4"
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/parallel"
 	"github.com/beilunyang/openhongguo/adapters/httptransport"
@@ -145,6 +146,10 @@ type Service struct {
 	// 内部状态全部收敛到 vmp4 子包，Service 仅作为其 Backend 适配层。
 	vmp4 *vmp4.Manager
 
+	// vffgo 纯 Go 直喂通路：内核虚拟会话 + 独立随机端口会话外壳都收敛到 vffgo 子包，
+	// Service 仅作为其 Backend 适配层与门面转发。
+	vffgoCore *vffgo.Manager
+
 	// vff ffmpeg 库路线管理器：复用 Demuxer 长连接 + 库内 remux 成 fMP4 流，
 	// 与 vmp4 并行可切换；内部状态收敛到 vff 子包。
 	vff *vff.Manager
@@ -234,6 +239,7 @@ func NewService(cfg Config) (*Service, error) {
 	}
 
 	s.vmp4 = vmp4.NewManager(s, filepath.Join(cfg.CacheDir, "vmp4", "cache"), cfg.MaxCacheMB*1024*1024)
+	s.vffgoCore = vffgo.NewManager(vffgoBackend{svc: s}, filepath.Join(cfg.CacheDir, "vff_go", "cache"), cfg.MaxCacheMB*1024*1024)
 	s.vff = vff.NewManager(s, vffDllDir(ffmpegPath), filepath.Join(cfg.CacheDir, "vff", "cache"))
 	logger.Printf("vff dll dir : %s", s.vff.DllDir())
 	s.vffmse = vffmse.NewManager(s, vffDllDir(ffmpegPath))
@@ -407,6 +413,10 @@ func (s *Service) ClearCache() error {
 	}
 	if s.vffmse != nil {
 		s.vffmse.CloseAll()
+	}
+	if s.vffgoCore != nil {
+		s.vffgoCore.ClearCache()
+		_ = os.RemoveAll(filepath.Join(s.cacheDir, "vff_go", "cache"))
 	}
 
 	entries, err := os.ReadDir(s.cacheDir)
@@ -1255,6 +1265,11 @@ func (s *Service) cleanupLoop() {
 		if s.vmp4 != nil {
 			s.vmp4.EvictDisk()
 			s.vmp4.PruneSessions()
+		}
+		if s.vffgoCore != nil {
+			s.vffgoCore.EvictDisk()
+			s.vffgoCore.PruneSessions()
+			s.vffgoCore.PruneIdle()
 		}
 		if s.vff != nil {
 			s.vff.PruneIdle()

@@ -76,7 +76,7 @@ func NewServer(cfg Config) (*Server, error) {
 		mediaBase:    strings.TrimSpace(cfg.MediaBase),
 		media:        cfg.Media,
 		cache:        newTTLCache(512),
-		logger:       logger,
+		logger:        logger,
 	}
 	// Load persisted signer settings if env/flag did not override them.
 	if s.signerURL == "" && s.settingsPath != "" {
@@ -157,6 +157,9 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/vmp4/download/{token}", s.handleVMP4Download)
 	// vff ffmpeg 库路线：库内解密 + 库内 remux 成 fMP4 流，与 vmp4 并行可切换。
 	mux.HandleFunc("GET /api/vff/play/{token}", s.handleVFFPlay)
+	// vffgo 纯 Go 直喂：独立随机端口子 mux，控制面会话建立/释放。与 Wails binding 并列两出口。
+	mux.HandleFunc("GET /api/vffgo/open/{token}", s.handleVffgoOpen)
+	mux.HandleFunc("POST /api/vffgo/close/{token}", s.handleVffgoClose)
 	// vffmse 路线：后端 libavformat demux，按需 seek 读出 fMP4 分片，前端 MSE
 	// appendBuffer；与 vmp4/vff 同级并行。两入口：init 段、play（seek_tick 刻度 / seek_pts 秒）。
 	mux.HandleFunc("GET /api/vffmse/{token}/init", s.handleVffMseInit)
@@ -778,6 +781,30 @@ func (s *Server) handleVMP4Download(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleVFFPlay(w http.ResponseWriter, r *http.Request) {
 	s.media.ServeVFFPlay(w, r, r.PathValue("token"))
+}
+
+// handleVffgoOpen 建立 vffgo 会话：按 token 查主表 entry 快照，开独立随机端口子 mux，
+// 返回媒体绝对地址与会话 token。外壳与内核都在 media 子包，本 handler 只做转发。
+// 与 Wails binding OpenSession 为并列出口。
+func (s *Server) handleVffgoOpen(w http.ResponseWriter, r *http.Request) {
+	token := r.PathValue("token")
+	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+	defer cancel()
+	mediaURL, sessionToken, err := s.media.OpenVffGoSession(ctx, token)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "VFFGO_OPEN_FAILED", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"token":     sessionToken,
+		"media_url": mediaURL,
+	})
+}
+
+// handleVffgoClose 释放 vffgo 会话：关闭 listener 并摘除句柄；内核会话与缓存不清。
+func (s *Server) handleVffgoClose(w http.ResponseWriter, r *http.Request) {
+	s.media.CloseVffGoSession(r.PathValue("token"))
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleVffMseInit(w http.ResponseWriter, r *http.Request) {

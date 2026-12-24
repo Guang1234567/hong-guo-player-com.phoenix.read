@@ -13,6 +13,7 @@
 export type PlayerMode =
   | 'vff'
   | 'vmp4'
+  | 'vffgo'
   | 'vffmse'
   | 'vffmse-dual'
   | 'vffmse-global'

@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
-import { Search, Bookmark, SlidersHorizontal, Play, ArrowLeft } from 'lucide-vue-next'
+import { Search, Bookmark, SlidersHorizontal, ArrowLeft } from 'lucide-vue-next'
 import { api, type Suggestion } from '@/api/client'
 import { libraryStore } from '@/stores/history'
 
@@ -47,6 +47,24 @@ watch(
   { immediate: true },
 )
 
+// 流星入场只在首次进入首页播放一次：中央大图标沿弧线缩小、旋转飞回左上角。
+const meteor = ref(false)
+let meteorTimer: ReturnType<typeof setTimeout> | null = null
+let meteorPlayed = false
+watch(
+  () => route.path,
+  (p) => {
+    if (p !== '/' || meteorPlayed) return
+    meteorPlayed = true
+    meteor.value = true
+    if (meteorTimer) clearTimeout(meteorTimer)
+    meteorTimer = setTimeout(() => {
+      meteor.value = false
+    }, 4300)
+  },
+  { immediate: true },
+)
+
 onMounted(async () => {
   document.addEventListener('click', handleOutsideClick)
   try {
@@ -61,6 +79,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   document.removeEventListener('click', handleOutsideClick)
+  if (meteorTimer) clearTimeout(meteorTimer)
 })
 
 function handleOutsideClick(e: MouseEvent) {
@@ -130,9 +149,12 @@ function pickSuggestion(s: Suggestion) {
         <ArrowLeft :size="18" />
       </button>
       <RouterLink to="/" class="brand">
-        <span class="brand-mark">
-          <Play :size="14" fill="currentColor" />
-        </span>
+        <img
+          class="brand-mark"
+          :class="{ 'brand-mark--hidden': meteor }"
+          src="/appicon.png"
+          alt="红果短剧"
+        />
         <span class="brand-name">红果短剧</span>
       </RouterLink>
 
@@ -217,6 +239,8 @@ function pickSuggestion(s: Suggestion) {
       </RouterLink>
     </nav>
   </header>
+
+  <img v-if="meteor" class="meteor-icon" src="/appicon.png" alt="" />
 </template>
 
 <style scoped>
@@ -261,17 +285,203 @@ function pickSuggestion(s: Suggestion) {
   font-size: 16px;
   letter-spacing: -0.01em;
   flex-shrink: 0;
+  perspective: 420px;
 }
 
 .brand-mark {
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
-  background: var(--accent);
-  color: #fff;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  object-fit: cover;
+  transform-style: preserve-3d;
+  transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.25s ease, opacity 0.2s ease;
+}
+
+.brand-mark--hidden {
+  opacity: 0;
+}
+
+.brand:hover .brand-mark {
+  transform: scale(1.12);
+  animation: brand-coin-spin 0.8s cubic-bezier(0.4, 0, 0.2, 1);
+  box-shadow:
+    0 0 22px rgba(255, 100, 66, 0.8),
+    0 0 44px rgba(255, 130, 86, 0.5);
+}
+
+@keyframes brand-coin-spin {
+  0% {
+    transform: rotateY(0deg) rotateX(0deg) scale(1.12);
+  }
+  25% {
+    transform: rotateY(90deg) rotateX(10deg) scale(1.12);
+  }
+  50% {
+    transform: rotateY(180deg) rotateX(0deg) scale(1.12);
+  }
+  75% {
+    transform: rotateY(270deg) rotateX(-10deg) scale(1.12);
+  }
+  100% {
+    transform: rotateY(360deg) rotateX(0deg) scale(1.12);
+  }
+}
+
+.meteor-icon {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  width: 240px;
+  height: 240px;
+  z-index: 2000;
+  pointer-events: none;
+  transform-style: preserve-3d;
+  filter: drop-shadow(0 0 18px rgba(255, 120, 80, 0.55));
+  animation:
+    meteor-idle 3s ease-in-out infinite,
+    meteor-fly 1.3s cubic-bezier(0.5, 0, 0.3, 1) 3s forwards;
+}
+
+@keyframes meteor-idle {
+  0% {
+    transform: translate(-50%, -50%) perspective(600px) rotateY(0deg) rotateX(0deg) scale(1);
+  }
+  50% {
+    transform: translate(-50%, -50%) perspective(600px) rotateY(180deg) rotateX(8deg) scale(1);
+  }
+  100% {
+    transform: translate(-50%, -50%) perspective(600px) rotateY(360deg) rotateX(0deg) scale(1);
+  }
+}
+
+@keyframes meteor-fly {
+  0% {
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%) scale(1) rotate(0deg);
+    opacity: 1;
+    animation-timing-function: ease-in-out;
+  }
+  5% {
+    left: 53.5%;
+    top: 46.5%;
+    transform: translate(-50%, -50%) scale(0.92) rotate(20deg);
+    animation-timing-function: ease-in-out;
+  }
+  10% {
+    left: 57%;
+    top: 43%;
+    transform: translate(-50%, -50%) scale(0.84) rotate(40deg);
+    animation-timing-function: ease-in-out;
+  }
+  15% {
+    left: 60%;
+    top: 39%;
+    transform: translate(-50%, -50%) scale(0.77) rotate(63deg);
+    animation-timing-function: ease-in-out;
+  }
+  20% {
+    left: 63%;
+    top: 35%;
+    transform: translate(-50%, -50%) scale(0.7) rotate(85deg);
+    animation-timing-function: ease-in-out;
+  }
+  25% {
+    left: 64.5%;
+    top: 31.5%;
+    transform: translate(-50%, -50%) scale(0.64) rotate(108deg);
+    animation-timing-function: ease-in-out;
+  }
+  30% {
+    left: 66%;
+    top: 28%;
+    transform: translate(-50%, -50%) scale(0.58) rotate(130deg);
+    animation-timing-function: ease-in-out;
+  }
+  35% {
+    left: 65%;
+    top: 25%;
+    transform: translate(-50%, -50%) scale(0.53) rotate(153deg);
+    animation-timing-function: ease-in-out;
+  }
+  40% {
+    left: 64%;
+    top: 22%;
+    transform: translate(-50%, -50%) scale(0.48) rotate(175deg);
+    animation-timing-function: ease-in-out;
+  }
+  45% {
+    left: 60.5%;
+    top: 19.5%;
+    transform: translate(-50%, -50%) scale(0.44) rotate(198deg);
+    animation-timing-function: ease-in-out;
+  }
+  50% {
+    left: 57%;
+    top: 17%;
+    transform: translate(-50%, -50%) scale(0.4) rotate(220deg);
+    animation-timing-function: ease-in-out;
+  }
+  55% {
+    left: 52%;
+    top: 15.5%;
+    transform: translate(-50%, -50%) scale(0.37) rotate(240deg);
+    animation-timing-function: ease-in-out;
+  }
+  60% {
+    left: 47%;
+    top: 14%;
+    transform: translate(-50%, -50%) scale(0.33) rotate(260deg);
+    animation-timing-function: ease-in-out;
+  }
+  65% {
+    left: 41.5%;
+    top: 13%;
+    transform: translate(-50%, -50%) scale(0.3) rotate(278deg);
+    animation-timing-function: ease-in-out;
+  }
+  70% {
+    left: 36%;
+    top: 12%;
+    transform: translate(-50%, -50%) scale(0.27) rotate(295deg);
+    animation-timing-function: ease-in-out;
+  }
+  75% {
+    left: 30.5%;
+    top: 12.5%;
+    transform: translate(-50%, -50%) scale(0.24) rotate(310deg);
+    animation-timing-function: ease-in-out;
+  }
+  80% {
+    left: 25%;
+    top: 13%;
+    transform: translate(-50%, -50%) scale(0.21) rotate(325deg);
+    animation-timing-function: ease-in-out;
+  }
+  85% {
+    left: 20.5%;
+    top: 16.5%;
+    transform: translate(-50%, -50%) scale(0.19) rotate(335deg);
+    animation-timing-function: ease-in-out;
+  }
+  90% {
+    left: 16%;
+    top: 20%;
+    transform: translate(-50%, -50%) scale(0.16) rotate(345deg);
+    animation-timing-function: ease-in-out;
+  }
+  95% {
+    left: 12%;
+    top: 24%;
+    transform: translate(-50%, -50%) scale(0.15) rotate(352deg);
+    animation-timing-function: ease-in-out;
+  }
+  100% {
+    left: 36px;
+    top: 30px;
+    transform: translate(-50%, -50%) scale(0.133) rotate(360deg);
+    opacity: 1;
+  }
 }
 
 .nav-links {

@@ -42,6 +42,9 @@ Thumbs.db
 
 # 发布产物
 releases/
+
+# 规划草稿（不入库）
+vff_go-plan.md
 cmd/
 *.syso
 build/.icon-backup/

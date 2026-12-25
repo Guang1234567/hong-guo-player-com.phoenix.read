@@ -35,10 +35,28 @@ const (
 // vffgoChunk 一个固定字节段：存该区间内已回源到的上游密文。
 type vffgoChunk struct {
 	idx   int64  // SrcOffset / chunkSize
-	lo, hi int    // chunk 内有效字节区间 [lo, hi)
+	lo, hi int    // chunk 内有效字节区间 [lo, hi)（包络边界，内部可能仍有空洞）
 	data  []byte // 原始上游密文（未解密）
+	bits  []byte // chunk 内已回填字节位图（1=该字节已有有效密文），区分包络内部空洞
 	bytes int64
 	elem  *list.Element
+}
+
+// setChunkBits 置位 chunk 内 [lo, hi) 已回填。
+func setChunkBits(bits []byte, lo, hi int) {
+	for p := lo; p < hi; p++ {
+		bits[p>>3] |= 1 << (p & 7)
+	}
+}
+
+// chunkBitsSet 判断 chunk 内 [lo, hi) 字节是否全部已回填（无空洞）。
+func chunkBitsSet(bits []byte, lo, hi int) bool {
+	for p := lo; p < hi; p++ {
+		if bits[p>>3]&(1<<(p&7)) == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // vffgoFlow 一条流的外层桶：内层挂该流的 chunk LRU。
@@ -151,7 +169,8 @@ func (c *vffgoCache) CollectCipher(prefix string, vs []VirtualSample) (ciphers [
 			}
 			sLo := max(off, chunkStart)
 			sHi := min(off+size, chunkStart+vffgoChunkSize)
-			if relLo, relHi := int(sLo-chunkStart), int(sHi-chunkStart); relLo < ch.lo || relHi > ch.hi {
+			relLo, relHi := int(sLo-chunkStart), int(sHi-chunkStart)
+			if relLo < ch.lo || relHi > ch.hi || !chunkBitsSet(ch.bits, relLo, relHi) {
 				c.diag.isWarmMiss(prefix, idx)
 				covered = false
 				break
@@ -214,7 +233,9 @@ func (c *vffgoCache) PutCipher(prefix string, base int64, raw []byte) {
 		if ch == nil {
 			cp := make([]byte, take)
 			copy(cp, slice)
-			ch = &vffgoChunk{idx: idx, lo: lo, hi: hi, data: cp, bytes: int64(take)}
+			bits := make([]byte, vffgoChunkSize/8)
+			setChunkBits(bits, lo, hi)
+			ch = &vffgoChunk{idx: idx, lo: lo, hi: hi, data: cp, bits: bits, bytes: int64(take)}
 			flow.chunks[idx] = ch
 			ch.elem = flow.inner.PushFront(ch)
 			flow.usedBytes += int64(take)
@@ -234,8 +255,16 @@ func (c *vffgoCache) PutCipher(prefix string, base int64, raw []byte) {
 				merged := make([]byte, newHi-newLo)
 				copy(merged[ch.lo-newLo:], ch.data)
 				copy(merged[lo-newLo:], slice)
+				// 位图按 chunk 内绝对偏移 OR：先保留旧有效位，再置上新段位。
+				mbits := make([]byte, vffgoChunkSize/8)
+				for p := ch.lo; p < ch.hi; p++ {
+					if ch.bits[p>>3]&(1<<(p&7)) != 0 {
+						mbits[p>>3] |= 1 << (p & 7)
+					}
+				}
+				setChunkBits(mbits, lo, hi)
 				delta := int64(len(merged) - len(ch.data))
-				ch.lo, ch.hi, ch.data = newLo, newHi, merged
+				ch.lo, ch.hi, ch.data, ch.bits = newLo, newHi, merged, mbits
 				ch.bytes = int64(len(merged))
 				flow.usedBytes += delta
 				c.usedBytes += delta

@@ -169,6 +169,75 @@ func TestZZVffgoCacheCrossChunk(t *testing.T) {
 	}
 }
 
+// 同一 chunk 被多段分离的 Range 先后回填（交叠合并 + 右端扩展）后，跨 chunk 命中读取
+// 必须拼回与原始密文逐字节一致的内容。模拟多轮 seek 产生的重叠回填。
+func TestZZVffgoCacheMultiPutReassemble(t *testing.T) {
+	const total = 100000
+	orig := make([]byte, total)
+	for i := range orig {
+		orig[i] = byte(i & 0xff)
+	}
+	c := newVffgoCache(t.TempDir(), 1<<20)
+	src := testSrc("s", "e", "720p", "h264", "key-1")
+	prefix := flowPrefix(src)
+
+	// 三段回填：[0,40000)、[30000,70000)（与前一段在 chunk1 交叠并扩到 chunk2）、[70000,100000)。
+	c.PutCipher(prefix, 0, orig[0:40000])
+	c.PutCipher(prefix, 30000, orig[30000:70000])
+	c.PutCipher(prefix, 70000, orig[70000:100000])
+
+	// 用一串覆盖全区间的小样本（含 chunk 边界附近）逐段比对。
+	var items []VirtualSample
+	var off uint64
+	for off < total {
+		size := uint64(137)
+		if off+size > total {
+			size = total - off
+		}
+		items = append(items, testSample("video", len(items), off, size))
+		off += size
+	}
+	cipher, hits := c.CollectCipher(prefix, items)
+	for i, vs := range items {
+		if hits[i] != srcMem {
+			t.Fatalf("sample %d off=%d miss after multi-put", i, vs.SrcOffset)
+		}
+		want := orig[vs.SrcOffset : vs.SrcOffset+uint64(vs.Size)]
+		if !bytes.Equal(cipher[i], want) {
+			t.Fatalf("sample %d off=%d mismatch len=%d", i, vs.SrcOffset, vs.Size)
+		}
+	}
+}
+
+// 同一 chunk 内不相交回填中间留空洞：跨空洞的样本必须判 miss，不能把零字节当密文返回。
+func TestZZVffgoCacheHoleIsMiss(t *testing.T) {
+	c := newVffgoCache(t.TempDir(), 1<<20)
+	src := testSrc("s", "e", "720p", "h264", "key-1")
+	prefix := flowPrefix(src)
+
+	// chunk0 只回填 [0,100) 和 [200,300)，中间 [100,200) 是空洞。
+	c.PutCipher(prefix, 0, bytes.Repeat([]byte("a"), 100))
+	c.PutCipher(prefix, 200, bytes.Repeat([]byte("b"), 100))
+
+	// 样本 [150,180) 落在空洞，应 miss。
+	hole := testSample("video", 0, 150, 30)
+	_, hits := c.CollectCipher(prefix, []VirtualSample{hole})
+	if hits[0] == srcMem {
+		t.Error("sample spanning hole must be miss")
+	}
+	// 两段完整样本仍应命中。
+	cipher, hits := c.CollectCipher(prefix, []VirtualSample{
+		testSample("video", 1, 0, 100),
+		testSample("video", 2, 200, 100),
+	})
+	if hits[0] != srcMem || hits[1] != srcMem {
+		t.Errorf("edge samples should hit: %v", hits)
+	}
+	if !bytes.Equal(cipher[0], bytes.Repeat([]byte("a"), 100)) || !bytes.Equal(cipher[1], bytes.Repeat([]byte("b"), 100)) {
+		t.Errorf("edge payload wrong: %q %q", cipher[0], cipher[1])
+	}
+}
+
 func TestZZVffgoSafeID(t *testing.T) {
 	cases := map[string]string{
 		"7660507391078714430": "7660507391078714430",

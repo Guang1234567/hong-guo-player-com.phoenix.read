@@ -19,9 +19,25 @@ function directPlayable(stream: StreamOption): boolean {
   return true
 }
 
-/** vffgo 资格：直喂口径可播，且流上带可查表钥匙 token。 */
+/**
+ * 是否处于 Wails 运行时壳内（WebView2 / WKWebView / Android WebView 注入了原生桥）。
+ * 纯系统浏览器没有桥，vffgo 的 RPC binding（OpenSession/CloseSession）不可用，
+ * 此时直接放弃 vffgo，由工厂回退 vmp4/vff 等 HTTP 直喂路线。
+ */
+function hasWailsBridge(): boolean {
+  if (typeof window === 'undefined') return false
+  const w = window as Record<string, any>
+  return !!(
+    w.chrome?.webview?.postMessage ||
+    w.webkit?.messageHandlers?.external?.postMessage ||
+    w._wails?.invoke ||
+    w.wails?.invoke
+  )
+}
+
+/** vffgo 资格：处于 Wails 壳内、直喂口径可播，且流上带可查表钥匙 token。 */
 export function canAttemptVffgo(stream: StreamOption): boolean {
-  return directPlayable(stream) && !!stream.token
+  return hasWailsBridge() && directPlayable(stream) && !!stream.token
 }
 
 /** 创建 vffgo 直喂会话实例。 */

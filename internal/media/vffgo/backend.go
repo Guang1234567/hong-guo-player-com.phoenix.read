@@ -9,6 +9,7 @@ package vffgo
 
 import (
 	"context"
+	"crypto/cipher"
 	"time"
 
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/mp4box"
@@ -27,17 +28,20 @@ type Source struct {
 	ExpiresAt  time.Time
 }
 
-// Decryptor CENC-AES-128-CTR 样本解密器（上层 cencDecryptor 实现该接口）。
+// Decryptor CENC-AES-128-CTR 样本/区间解密器（上层 cencDecryptor 实现该接口）。
 type Decryptor interface {
 	// Decrypt 解密单个样本；iv 为空时原样返回。subs 为 nil/空表示整样本按流加密。
+	// 旧自拼链路使用；原样代理链路改走 Block 做 span 级区间 CTR 解密。
 	Decrypt(sample []byte, iv []byte, subs []mp4box.SubsampleRange) ([]byte, error)
+	// Block 暴露底层 AES-128 分组密码，供原样代理在原始字节缓冲上做区间就地解密。
+	Block() cipher.Block
 }
 
 // Backend vffgo 子包回落到上层服务的能力端口。上层 media.Service 实现本接口并注入 Manager。
 type Backend interface {
 	// FetchSource 回源上游取 [start,end] 字节（密文或明文），backupURL 依次重试；
-	// 返回数据与 Content-Range 对齐后的实际起始偏移。
-	FetchSource(ctx context.Context, src Source, start, end int64) (raw []byte, base int64, err error)
+	// 返回数据、Content-Range 对齐后的实际起始偏移，以及上游总字节数 total（不可解析为 0）。
+	FetchSource(ctx context.Context, src Source, start, end int64) (raw []byte, base int64, total int64, err error)
 	// Decryptor 按 keyHex 取复用解密器；keyHex 为空返回 (nil, nil)（不加密）。
 	Decryptor(keyHex string) (Decryptor, error)
 	// ParsedMoov 按需回源并解析样本表（结果缓存由上层负责），不下载整集、不落盘。

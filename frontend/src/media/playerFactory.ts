@@ -39,8 +39,11 @@ function resolveMode(stream: StreamOption): PlayerMode | null {
   }
 
   // vffgo：binding 建会话的独立随机端口直喂通路，钥匙取 stream.token（不读 vffgo_url）。
+  // 无 Wails 桥（纯浏览器）或流不具备 vffgo 条件时，回退 remux 直喂路线，不锁死报错。
   if (prefsStore.playbackMode === 'vffgo') {
-    return canAttemptVffgo(stream) ? 'vffgo' : null
+    if (canAttemptVffgo(stream)) return 'vffgo'
+    const remux = pickRemuxRoute(stream, prefsStore.remuxRoute)
+    return remux ? remux.route : null
   }
 
   // 非 vffmse 偏好：评估直喂（vff 库 remux offset 口径 / vmp4 纯 Go 全局轴）。

@@ -8,7 +8,7 @@ import (
 
 // fakeBackend 测试用 Backend 实现：各能力可按需注入回调，未注入时返回空值。
 type fakeBackend struct {
-	fetch  func(ctx context.Context, src Source, start, end int64) ([]byte, int64, error)
+	fetch  func(ctx context.Context, src Source, start, end int64) ([]byte, int64, int64, error)
 	dec    Decryptor
 	parsed func(ctx context.Context, src Source) (*mp4box.ParsedMp4, error)
 	lookup func(token string) (Source, bool)
@@ -16,11 +16,11 @@ type fakeBackend struct {
 	logf   func(format string, args ...any)
 }
 
-func (f *fakeBackend) FetchSource(ctx context.Context, src Source, start, end int64) ([]byte, int64, error) {
+func (f *fakeBackend) FetchSource(ctx context.Context, src Source, start, end int64) ([]byte, int64, int64, error) {
 	if f.fetch != nil {
 		return f.fetch(ctx, src, start, end)
 	}
-	return nil, 0, nil
+	return nil, 0, 0, nil
 }
 
 func (f *fakeBackend) Decryptor(keyHex string) (Decryptor, error) { return f.dec, nil }

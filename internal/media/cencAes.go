@@ -43,6 +43,10 @@ func (d *cencDecryptor) Decrypt(sample []byte, iv []byte, subs []mp4box.Subsampl
 	return d.decrypt(sample, iv, subs)
 }
 
+// Block 暴露底层 AES-128 分组密码，供原样代理通路做 span 级区间 CTR 解密；
+// 整样本 Decrypt 路径不受影响。
+func (d *cencDecryptor) Block() cipher.Block { return d.block }
+
 // decrypt 解密单个样本；iv 为空时原样返回。subsamples 为 nil/空表示整样本加密。
 func (d *cencDecryptor) decrypt(sample []byte, iv []byte, subsamples []SubsampleRange) ([]byte, error) {
 	if len(iv) == 0 || len(sample) == 0 {

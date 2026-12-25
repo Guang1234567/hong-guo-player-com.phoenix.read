@@ -214,6 +214,13 @@ function clearSlot(slot: 0 | 1) {
   }
 }
 
+// 整页刷新 / 关闭 / 跳转（Vue 卸载钩子不触发）时兜底释放双槽会话；
+// beforeunload 中的 RPC 可能随卸载被打断，后端 TTL 淘汰为最终兜底。
+function releaseAllSlots(): void {
+  clearSlot(0)
+  clearSlot(1)
+}
+
 /** 把播放器实例的状态事件接到 UI 响应式状态；组件不直接感知具体引擎类型。 */
 function wirePlayerEvents(slot: 0 | 1, player: BasePlayerSession, gen: number) {
   player.on('status', (status, err) => {
@@ -393,6 +400,7 @@ watch(
 
       activeSlot.value = other
       preloadReady.value = false
+      preloadRequestedFor.value = ''
       isBuffering.value = false
       emit('mode-change', slotMode[other] ?? 'vmp4')
 
@@ -427,6 +435,7 @@ watch(
     bufferedEnd.value = resumeAt
     isBuffering.value = true
     preloadReady.value = false
+    preloadRequestedFor.value = ''
     clearSlot(other)
 
     void loadIntoSlot(activeSlot.value, stream, { paused: !!props.resumePaused, position: resumeAt })
@@ -1067,6 +1076,7 @@ function switchEngine(mode: PlayerMode): void {
   // 清掉上一轮的错误态，避免残留遮罩
   streamError.value = ''
   isBuffering.value = true
+  preloadRequestedFor.value = ''
   // 长按 2x 是临时态，切引擎时归位到正常倍速；画中画随旧会话退出，避免绑定悬在重建流上。
   resetHoldSpeed()
   if (document.pictureInPictureElement) {
@@ -1104,6 +1114,8 @@ onMounted(() => {
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('keyup', onKeyup)
   window.addEventListener('blur', resetHoldSpeed)
+  window.addEventListener('beforeunload', releaseAllSlots)
+  window.addEventListener('pagehide', releaseAllSlots)
   if (props.activeStream) {
     const cur = activeSlot.value
     const el = videoRefs.value[cur]
@@ -1125,9 +1137,10 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('keyup', onKeyup)
   window.removeEventListener('blur', resetHoldSpeed)
+  window.removeEventListener('beforeunload', releaseAllSlots)
+  window.removeEventListener('pagehide', releaseAllSlots)
   document.body.style.overflow = ''
-  clearSlot(0)
-  clearSlot(1)
+  releaseAllSlots()
 })
 </script>
 

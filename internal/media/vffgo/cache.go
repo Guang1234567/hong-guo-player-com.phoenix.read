@@ -2,6 +2,8 @@ package vffgo
 
 import (
 	"container/list"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -11,8 +13,8 @@ import (
 // 密文字节 chunk 二级内存缓存（纯内存，磁盘 .bin 骨架已停用）。
 //
 // 组织分两层：
-//   - 外层 LRU 按流身份分桶，键 = series/episode/definition/codec/keyHex，
-//     避免同集多清晰度 / 不同密钥的密文串缓存。不分 track：样本按上游全局
+//   - 外层 LRU 按流身份分桶，键 = series/episode/definition/codec/keyHex + URL 内容指纹，
+//     避免同集多清晰度 / 不同密钥 / 备用线路的密文串缓存。不分 track：样本按上游全局
 //     SrcOffset 寻址，音视频偏移天然不撞号。
 //   - 内层 LRU 按固定字节段组织，chunk 键 = SrcOffset / vffgoChunkSize；
 //     entry 存该区间内已回源到的上游密文（未解密），lo/hi 记录 chunk 内
@@ -30,33 +32,21 @@ const (
 	vffgoMemMaxBytes = 32 << 20
 	// vffgoMemWatermark 内存超上限后淘汰到该比例。
 	vffgoMemWatermark = 80
+	// vffgoMaxReadSpan 单次 readPrefix 加锁拷贝的字节上限。
+	vffgoMaxReadSpan = 1 << 20
+	// vffgoHoleScanMax nextHoleEnd 向后扫描的 chunk 数上限。
+	vffgoHoleScanMax = 64
 )
 
 // vffgoChunk 一个固定字节段：存该区间内已回源到的上游密文。
+// lo/hi 为 chunk 内有效包络 [lo, hi)；data 以 lo 为基准、长度 hi-lo。包络内部不另存空洞位，
+// 读取侧 readPrefix 遇 chunk 缺失或包络断点即停，洞按 miss 处理。
 type vffgoChunk struct {
-	idx   int64  // SrcOffset / chunkSize
-	lo, hi int    // chunk 内有效字节区间 [lo, hi)（包络边界，内部可能仍有空洞）
-	data  []byte // 原始上游密文（未解密）
-	bits  []byte // chunk 内已回填字节位图（1=该字节已有有效密文），区分包络内部空洞
-	bytes int64
-	elem  *list.Element
-}
-
-// setChunkBits 置位 chunk 内 [lo, hi) 已回填。
-func setChunkBits(bits []byte, lo, hi int) {
-	for p := lo; p < hi; p++ {
-		bits[p>>3] |= 1 << (p & 7)
-	}
-}
-
-// chunkBitsSet 判断 chunk 内 [lo, hi) 字节是否全部已回填（无空洞）。
-func chunkBitsSet(bits []byte, lo, hi int) bool {
-	for p := lo; p < hi; p++ {
-		if bits[p>>3]&(1<<(p&7)) == 0 {
-			return false
-		}
-	}
-	return true
+	idx    int64  // SrcOffset / chunkSize
+	lo, hi int    // chunk 内有效字节区间 [lo, hi)
+	data   []byte // 原始上游密文（未解密）
+	bytes  int64
+	elem   *list.Element
 }
 
 // vffgoFlow 一条流的外层桶：内层挂该流的 chunk LRU。
@@ -111,99 +101,113 @@ func vffgoSafeID(s string) string {
 	return filepath.Base(s)
 }
 
-// flowPrefix 流身份前缀：series/episode/definition/codec/keyHex 五段不变身份清洗拼接。
-// 一批样本共享同一前缀，只在入口算一次。
+// flowPrefix 流身份前缀：series/episode/definition/codec/keyHex 五段不变身份清洗拼接，
+// 末尾再附 URL/备用线/独立音轨/keyHex 的内容指纹短段（#333），消解同集多流、备用线路
+// 或 meta 错填导致的跨流串缓存明文。一批样本共享同一前缀，只在入口算一次。
 func flowPrefix(src Source) string {
-	return fmt.Sprintf("%s/%s/%s/%s/%s",
+	return fmt.Sprintf("%s/%s/%s/%s/%s/%s",
 		vffgoSafeID(src.SeriesID),
 		vffgoSafeID(src.EpisodeID),
 		vffgoSafeID(src.Definition),
 		vffgoSafeID(src.Codec),
 		vffgoSafeID(src.KeyHex),
+		urlFingerprint(src),
 	)
 }
 
-// CollectCipher 判定 vs 各样本的密文是否已被 chunk 完整覆盖。
-// 全覆盖：返回拼接好的连续密文，hits=srcMem；任一 chunk 缺口：整样本记 srcMiss，
-// ciphers[i]=nil。样本级整样本命中，不做部分命中。
-func (c *vffgoCache) CollectCipher(prefix string, vs []VirtualSample) (ciphers [][]byte, hits []cacheSource) {
-	ciphers = make([][]byte, len(vs))
-	hits = make([]cacheSource, len(vs))
+// urlFingerprint 对回源地址族（主 URL / 备用线 / 独立音轨）与密钥做 SHA-256 短摘要，
+// 取前 8 字节十六进制（16 hex）作为内容指纹。URL 会随签名轮换，不进明文段，只进指纹兜底区分。
+func urlFingerprint(src Source) string {
+	h := sha256.New()
+	h.Write([]byte(src.URL))
+	h.Write([]byte{0})
+	h.Write([]byte(src.BackupURL))
+	h.Write([]byte{0})
+	h.Write([]byte(src.AudioURL))
+	h.Write([]byte{0})
+	h.Write([]byte(src.KeyHex))
+	return hex.EncodeToString(h.Sum(nil)[:8])
+}
 
+// hasAt 单点判定 offset 是否已缓存（数据面 hybrid 回源前探测起点用）。
+func (c *vffgoCache) hasAt(prefix string, offset int64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
 	flow := c.flows[prefix]
 	if flow == nil {
-		warm := c.diag.isFlowWarmMiss(prefix)
-		for i := range vs {
-			hits[i] = srcMiss
-			if warm {
-				c.diag.warmMiss.Add(1)
-			}
-		}
-		c.diag.collectMiss.Add(int64(len(vs)))
-		return
+		return false
 	}
+	cs := int64(vffgoChunkSize)
+	ch := flow.chunks[offset/cs]
+	if ch == nil {
+		return false
+	}
+	rel := int(offset % cs)
+	return rel >= ch.lo && rel < ch.hi
+}
 
-	for i := range vs {
-		off := vs[i].SrcOffset
-		size := uint64(vs[i].Size)
-		if size == 0 {
-			hits[i] = srcMiss
-			c.diag.collectMiss.Add(1)
+// readPrefix 从 offset 起返回最长连续已缓存前缀的拷贝，最多 maxLen（封顶 vffgoMaxReadSpan）。
+// 跨 chunk 连续拼接；遇 chunk 缺失、包络断点或 chunk 尾即停，洞字节不回填补零。
+func (c *vffgoCache) readPrefix(prefix string, offset, maxLen int64) []byte {
+	if offset < 0 || maxLen <= 0 {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	flow := c.flows[prefix]
+	if flow == nil {
+		return nil
+	}
+	want := min(maxLen, vffgoMaxReadSpan)
+	cs := int64(vffgoChunkSize)
+	pos := offset
+	var out []byte
+	for want > 0 {
+		idx := pos / cs
+		rel := int(pos % cs)
+		ch := flow.chunks[idx]
+		if ch == nil || rel < ch.lo || rel >= ch.hi {
+			break
+		}
+		c.touchChunkLocked(flow, ch)
+		avail := min(int64(ch.hi-rel), want)
+		startInData := rel - ch.lo
+		out = append(out, ch.data[startInData:startInData+int(avail)]...)
+		pos += avail
+		want -= avail
+		if rel+int(avail) < int(cs) {
+			break
+		}
+	}
+	return out
+}
+
+// nextHoleEnd 返回从 pos 起的未缓存洞在 end 内的 inclusive 结束偏移；
+// 若后面某已缓存 chunk 起点落在 (pos, end] 内，洞止于其前，避免重复回源；最多扫 vffgoHoleScanMax 个 chunk。
+func (c *vffgoCache) nextHoleEnd(prefix string, pos, end int64) int64 {
+	if pos > end {
+		return end
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	flow := c.flows[prefix]
+	if flow == nil {
+		return end
+	}
+	cs := int64(vffgoChunkSize)
+	startIdx := pos / cs
+	endIdx := min(end/cs, startIdx+vffgoHoleScanMax)
+	for idx := startIdx; idx <= endIdx; idx++ {
+		ch := flow.chunks[idx]
+		if ch == nil {
 			continue
 		}
-		idxStart := int64(off / vffgoChunkSize)
-		idxEnd := int64((off + size - 1) / vffgoChunkSize)
-
-		// 先只做覆盖判定，缺口即整样本 miss，不预分配缓冲。
-		covered := true
-		for idx := idxStart; idx <= idxEnd; idx++ {
-			chunkStart := uint64(idx) * vffgoChunkSize
-			ch := flow.chunks[idx]
-			if ch == nil {
-				c.diag.isWarmMiss(prefix, idx)
-				covered = false
-				break
-			}
-			sLo := max(off, chunkStart)
-			sHi := min(off+size, chunkStart+vffgoChunkSize)
-			relLo, relHi := int(sLo-chunkStart), int(sHi-chunkStart)
-			if relLo < ch.lo || relHi > ch.hi || !chunkBitsSet(ch.bits, relLo, relHi) {
-				c.diag.isWarmMiss(prefix, idx)
-				covered = false
-				break
-			}
+		entryStart := idx*cs + int64(ch.lo)
+		if entryStart > pos && entryStart <= end {
+			return entryStart - 1
 		}
-		if !covered {
-			hits[i] = srcMiss
-			c.diag.collectMiss.Add(1)
-			continue
-		}
-
-		// 全覆盖：跨 chunk 拼出连续密文缓冲。
-		cipher := make([]byte, size)
-		pos := off
-		for idx := idxStart; idx <= idxEnd; idx++ {
-			chunkStart := uint64(idx) * vffgoChunkSize
-			ch := flow.chunks[idx]
-			sLo := max(off, chunkStart)
-			sHi := min(off+size, chunkStart+vffgoChunkSize)
-			relLo := int(sLo - chunkStart)
-			n := sHi - sLo
-			srcOff := relLo - ch.lo
-			copy(cipher[pos-off:pos-off+n], ch.data[srcOff:srcOff+int(n)])
-			pos += n
-			c.diag.forgetEvicted(prefix, idx)
-			c.touchChunkLocked(flow, ch)
-		}
-		ciphers[i] = cipher
-		hits[i] = srcMem
-		c.diag.collectHit.Add(1)
-		c.touchFlowLocked(flow)
 	}
-	return
+	return end
 }
 
 // PutCipher 把一段从 base 起的上游密文按 chunk 落槽。已有 chunk 分三情形：
@@ -233,9 +237,7 @@ func (c *vffgoCache) PutCipher(prefix string, base int64, raw []byte) {
 		if ch == nil {
 			cp := make([]byte, take)
 			copy(cp, slice)
-			bits := make([]byte, vffgoChunkSize/8)
-			setChunkBits(bits, lo, hi)
-			ch = &vffgoChunk{idx: idx, lo: lo, hi: hi, data: cp, bits: bits, bytes: int64(take)}
+			ch = &vffgoChunk{idx: idx, lo: lo, hi: hi, data: cp, bytes: int64(take)}
 			flow.chunks[idx] = ch
 			ch.elem = flow.inner.PushFront(ch)
 			flow.usedBytes += int64(take)
@@ -247,25 +249,23 @@ func (c *vffgoCache) PutCipher(prefix string, base int64, raw []byte) {
 			switch {
 			case lo >= ch.lo && hi <= ch.hi:
 				// 已全覆盖：保留旧字节，仅刷新 LRU。
-			default:
-				// 交叠或同 chunk 内不相交：扩展缓冲，旧段原样保留、新段写入，
-				// 区间空洞留零；不相交也不覆盖同 chunk 的其他已回填样本。
+			case lo <= ch.hi && hi >= ch.lo:
+				// 交叠/相邻：合并为一个 span，旧段原样保留、新段写入。
 				newLo := min(lo, ch.lo)
 				newHi := max(hi, ch.hi)
 				merged := make([]byte, newHi-newLo)
 				copy(merged[ch.lo-newLo:], ch.data)
 				copy(merged[lo-newLo:], slice)
-				// 位图按 chunk 内绝对偏移 OR：先保留旧有效位，再置上新段位。
-				mbits := make([]byte, vffgoChunkSize/8)
-				for p := ch.lo; p < ch.hi; p++ {
-					if ch.bits[p>>3]&(1<<(p&7)) != 0 {
-						mbits[p>>3] |= 1 << (p & 7)
-					}
-				}
-				setChunkBits(mbits, lo, hi)
 				delta := int64(len(merged) - len(ch.data))
-				ch.lo, ch.hi, ch.data, ch.bits = newLo, newHi, merged, mbits
-				ch.bytes = int64(len(merged))
+				ch.lo, ch.hi, ch.data, ch.bytes = newLo, newHi, merged, int64(len(merged))
+				flow.usedBytes += delta
+				c.usedBytes += delta
+			default:
+				// 同 chunk 不相交：以最新回填替换旧段。
+				cp := make([]byte, take)
+				copy(cp, slice)
+				delta := int64(len(cp) - len(ch.data))
+				ch.lo, ch.hi, ch.data, ch.bytes = lo, hi, cp, int64(take)
 				flow.usedBytes += delta
 				c.usedBytes += delta
 			}

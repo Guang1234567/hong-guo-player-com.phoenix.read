@@ -45,9 +45,9 @@ func toVffGoSource(e *streamEntry) vffgo.Source {
 // 上不能同时挂两套同名方法。
 type vffgoBackend struct{ svc *Service }
 
-// FetchSource 回源上游取字节区间，委托现有 fetchSourceRange 原语。
-func (b vffgoBackend) FetchSource(ctx context.Context, src vffgo.Source, start, end int64) ([]byte, int64, error) {
-	return b.svc.fetchSourceRange(ctx, entryFromVffGoSource(src), start, end)
+// FetchSource 回源上游取字节区间，委托现有 fetchSourceRangeMeta 原语，一并返回上游总大小。
+func (b vffgoBackend) FetchSource(ctx context.Context, src vffgo.Source, start, end int64) ([]byte, int64, int64, error) {
+	return b.svc.fetchSourceRangeMeta(ctx, entryFromVffGoSource(src), start, end)
 }
 
 // Decryptor 按 keyHex 取复用解密器，适配为 vffgo.Decryptor 接口。

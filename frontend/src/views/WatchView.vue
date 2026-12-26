@@ -181,6 +181,15 @@ const canVffgo = computed(
 // vffmse 系 MSE 通路：单 sb / 双 sb / 单 sb 全局轴 / 双 sb 全局轴（ffmpeg / pure-go / pure-ts）。
 const VFFMSE_MODES: PlaybackMode[] = ['vffmse', 'vffmse-dual', 'vffmse-global', 'vffmse-dual-global', 'vffmse-dual-global-go', 'vffmse-dual-global-ts']
 const isVffMseMode = (m: string): boolean => VFFMSE_MODES.includes(m as PlaybackMode)
+/** 播放模式归一到后端路线族：vffgo / vmp4 / vff / vffmse；无活跃会话返回 null。 */
+function routeFamily(mode: PlaybackMode | null): string | null {
+  if (!mode) return null
+  if (mode === 'vffgo') return 'vffgo'
+  if (mode === 'vmp4') return 'vmp4'
+  if (mode === 'vff') return 'vff'
+  if (isVffMseMode(mode)) return 'vffmse'
+  return null
+}
 /** 统一下拉取值：MSE/代理引擎模式（PlaybackMode）或后端直喂路线（RemuxRoute）。 */
 type RouteChoice = PlaybackMode
 // 任意一条可切换路线具备时显示统一路线下拉。
@@ -217,6 +226,12 @@ function switchToMse(route: PlaybackMode) {
 
 // 统一路线切换：vff/vmp4 走直喂重载链路，vffmse 系四条通路走 MSE 引擎热切换。
 function switchRoute(route: RouteChoice) {
+  // 跨族切换：旧路线后端资源随模式生命周期回收；同族、MSE 族内互切不触发。
+  const oldFamily = routeFamily(playerRef.value?.currentMode() ?? null)
+  const newFamily = routeFamily(route as PlaybackMode)
+  if (oldFamily && newFamily && oldFamily !== newFamily) {
+    void api.resetRoute(oldFamily).catch(() => {})
+  }
   if (isVffMseMode(route as PlaybackMode)) {
     switchToMse(route as PlaybackMode)
     return

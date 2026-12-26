@@ -76,3 +76,11 @@ func (m *Manager) PruneIdle() {}
 
 // CloseAll 方案甲无媒体会话，保留为 no-op 以兼容上层关闭调用。
 func (m *Manager) CloseAll() {}
+
+// Reset 按模式生命周期回收：清空静态样本表缓存。
+func (m *Manager) Reset() {
+	m.parsed.Range(func(k, _ any) bool {
+		m.parsed.Delete(k)
+		return true
+	})
+}

@@ -431,6 +431,30 @@ func (s *Service) ClearCache() error {
 	return nil
 }
 
+// ResetRoute 按路线族回收该族易变状态（外壳会话、计划表、内存缓存），供前端切换到其他
+// 模式后调用。族名：vffgo / vmp4 / vff / vffmse（vffmse 各通路归一到一族）。顶层共享的
+// 样本表 / 解密器 / 清单缓存与磁盘落盘产物不在回收范围；未知族名静默忽略。
+func (s *Service) ResetRoute(family string) {
+	switch family {
+	case "vffgo":
+		if s.vffgoCore != nil {
+			s.vffgoCore.Reset()
+		}
+	case "vmp4":
+		if s.vmp4 != nil {
+			s.vmp4.Reset()
+		}
+	case "vff":
+		if s.vff != nil {
+			s.vff.Reset()
+		}
+	case "vffmse":
+		if s.vffmse != nil {
+			s.vffmse.Reset()
+		}
+	}
+}
+
 // Resolve resolves playback info for an episode and registers short-lived stream tokens.
 // seriesID 为前端路由携带的剧集 id（用于方案 B 磁盘缓存归拢目录）；为空时回退 video_id。
 func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID, seriesID string, forceRefresh bool) (*PlaybackInfo, error) {

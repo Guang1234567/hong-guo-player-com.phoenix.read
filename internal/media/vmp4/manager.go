@@ -96,5 +96,16 @@ func (m *Manager) PruneSessions() {
 // ClearCache 清空内存样本缓存（磁盘文件由上层整目录删除）。
 func (m *Manager) ClearCache() { m.cache.Clear() }
 
+// Reset 按模式生命周期回收本族易变状态：清空虚拟会话表、明文样本缓存，并重建簇单飞组。
+// 磁盘落盘产物不在本方法回收范围。
+func (m *Manager) Reset() {
+	m.sessions.Range(func(k, _ any) bool {
+		m.sessions.Delete(k)
+		return true
+	})
+	m.ClearCache()
+	m.flight = singleflight.New[clusterResult]()
+}
+
 // EvictDisk 按磁盘 LRU 淘汰样本 .bin 文件，回落到磁盘水位线。
 func (m *Manager) EvictDisk() { m.cache.evictDisk() }

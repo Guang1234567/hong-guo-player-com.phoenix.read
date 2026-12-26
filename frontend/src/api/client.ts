@@ -359,6 +359,7 @@ export const api = {
     }),
   resetDevice: () => request<{ ok: boolean; message: string }>('/api/device/reset', { method: 'POST' }),
   clearCache: () => request<{ ok: boolean }>('/api/cache/clear', { method: 'POST' }),
+  resetRoute: (family: string) => request<{ ok: boolean }>(`/api/reset/${family}`, { method: 'POST' }),
 
   discover: (channel = '推荐', cursor = '', refresh = false) =>
     request<Page<SeriesSummary>>(`/api/discover${qs({ channel, cursor, refresh: refresh ? 1 : undefined })}`),

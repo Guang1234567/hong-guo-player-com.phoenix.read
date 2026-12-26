@@ -91,6 +91,20 @@ func (m *Manager) CloseSession(token string) {
 	_ = rt.ln.Close()
 }
 
+// CloseAllRoutes 关闭全部外壳会话：摘句柄、取消会话上下文、关闭 listener 与子 server。
+// 供模式生命周期 Reset 整族回收；逐条复用 CloseSession 的释放口径。
+func (m *Manager) CloseAllRoutes() {
+	m.mu.Lock()
+	tokens := make([]string, 0, len(m.routes))
+	for tok := range m.routes {
+		tokens = append(tokens, tok)
+	}
+	m.mu.Unlock()
+	for _, tok := range tokens {
+		m.CloseSession(tok)
+	}
+}
+
 // PruneIdle 兜底回收空闲超时或超出条数上限的外壳会话。正常路径由前端 CloseSession
 // 主动摘句柄并关闭 listener；本方法只兜住漏调（HMR / 异常退出）造成的残留。
 // 正在播放的会话 lastUsed 随数据面请求持续刷新，不会被误淘汰。由上层 cleanupLoop 周期驱动。

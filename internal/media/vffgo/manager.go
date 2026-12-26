@@ -73,6 +73,17 @@ func (m *Manager) PruneSessions() {
 // ClearCache 清空双层段包内存缓存。
 func (m *Manager) ClearCache() { m.cache.Clear() }
 
+// Reset 按模式生命周期回收本族全部易变状态：关闭全部外壳会话、清空计划表与密文缓存。
+// 顶层共享的解密器/样本表/清单缓存不在本方法回收范围。
+func (m *Manager) Reset() {
+	m.CloseAllRoutes()
+	m.sessions.Range(func(k, _ any) bool {
+		m.sessions.Delete(k)
+		return true
+	})
+	m.ClearCache()
+}
+
 // EvictDisk 磁盘缓存已停用，空实现保留兼容上层调用。
 func (m *Manager) EvictDisk() { m.cache.evictDisk() }
 

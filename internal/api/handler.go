@@ -124,6 +124,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/settings/signer", s.handleUpdateSigner)
 	mux.HandleFunc("POST /api/device/reset", s.handleResetDevice)
 	mux.HandleFunc("POST /api/cache/clear", s.handleClearCache)
+	mux.HandleFunc("POST /api/reset/{family}", s.handleResetRoute)
 	mux.HandleFunc("GET /api/img", s.handleImageProxy)
 
 	// Discovery & Search
@@ -292,6 +293,20 @@ func (s *Server) handleClearCache(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleResetRoute 回收指定路线族的易变状态（会话/计划表/内存缓存），供前端切换到其他模式
+// 后调用。族名：vffgo / vmp4 / vff / vffmse；非法族名返回 400。
+func (s *Server) handleResetRoute(w http.ResponseWriter, r *http.Request) {
+	family := r.PathValue("family")
+	switch family {
+	case "vffgo", "vmp4", "vff", "vffmse":
+	default:
+		writeError(w, http.StatusBadRequest, "UNKNOWN_ROUTE", "unknown route family: "+family)
+		return
+	}
+	s.media.ResetRoute(family)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) loadDiscoverFirstPage(ctx context.Context, ch string) (*sdk.Page[model.SeriesSummary], error) {

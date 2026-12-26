@@ -65,6 +65,28 @@ func TestCloseSessionUnknownIsNoop(t *testing.T) {
 	m.CloseSession("nope")
 }
 
+// TestResetReclaimsAllRoutesAndSessions：Reset 关闭全部外壳会话、清空计划表与会话缓存。
+func TestResetReclaimsAllRoutesAndSessions(t *testing.T) {
+	m := newTestManager()
+	a := newTestRoute(t, "tok-a", time.Now().Unix())
+	b := newTestRoute(t, "tok-b", time.Now().Unix())
+	m.routes["tok-a"] = a
+	m.routes["tok-b"] = b
+	m.sessions.Store("plan-a", "stale-plan")
+
+	m.Reset()
+
+	if len(m.routes) != 0 {
+		t.Fatalf("routes should be empty after reset, got %d", len(m.routes))
+	}
+	if !listenerClosed(a.ln) || !listenerClosed(b.ln) {
+		t.Fatal("reset should close all listeners")
+	}
+	if _, ok := m.sessions.Load("plan-a"); ok {
+		t.Fatal("sessions should be cleared after reset")
+	}
+}
+
 // TestPruneIdleEvictsStale：空闲超 TTL 的会话被淘汰并释放 listener，新近会话保留。
 func TestPruneIdleEvictsStale(t *testing.T) {
 	m := newTestManager()

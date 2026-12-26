@@ -75,6 +75,11 @@ func (m *Manager) PruneIdle() {}
 // CloseAll 方案甲无缓存会话，保留为 no-op 以兼容上层关闭调用。
 func (m *Manager) CloseAll() {}
 
+// Reset 按模式生命周期回收：重建 remux 单飞组。方案甲无内存会话/缓存，磁盘落盘不在此回收。
+func (m *Manager) Reset() {
+	m.flight = singleflight.New[string]()
+}
+
 // serveFile 按静态落盘文件做 Range 分发（http.ServeContent 原生支持 206）。
 // 命中后刷新访问时间作为磁盘 LRU 依据。
 func (m *Manager) serveFile(w http.ResponseWriter, r *http.Request, mp4 string) {

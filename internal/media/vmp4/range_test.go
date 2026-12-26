@@ -204,3 +204,14 @@ func TestZZVmp4StreamRangeMatchesRead(t *testing.T) {
 		t.Fatalf("mid streamRange mismatch: got %d want %d", recMid.Body.Len(), len(bodyMid))
 	}
 }
+
+func TestZZVmp4ResetClearsSessions(t *testing.T) {
+	mgr, se := zzBuildTestSession(t)
+	mgr.sessions.Store("plan-a", se)
+
+	mgr.Reset()
+
+	if _, ok := mgr.sessions.Load("plan-a"); ok {
+		t.Fatal("sessions should be cleared after reset")
+	}
+}

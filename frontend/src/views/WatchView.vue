@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   api,
@@ -106,6 +106,21 @@ const visibleEpisodes = computed(() => {
   const ch = episodeChunks.value[activeChunk.value]
   if (!ch) return episodes.value
   return episodes.value.slice(ch.start, ch.end)
+})
+
+// 选集面板 DOM 容器：分组条与集数网格同处一个纵向滚动流，切换后把激活项滚入可视区。
+const panelRef = ref<HTMLElement | null>(null)
+
+watch(activeChunk, () => {
+  void nextTick(() => {
+    panelRef.value?.querySelector('.chunk-tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  })
+})
+
+watch(currentEpisode, () => {
+  void nextTick(() => {
+    panelRef.value?.querySelector('.ep-btn.active')?.scrollIntoView({ block: 'nearest' })
+  })
 })
 
 const currentIndex = computed(() => {
@@ -764,7 +779,7 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- Right: Episode Selector Panel -->
-        <aside class="episodes-panel">
+        <aside ref="panelRef" class="episodes-panel">
           <div class="ep-panel-head">
             <div class="ep-head-left">
               <h2>选集</h2>
@@ -778,7 +793,7 @@ onBeforeUnmount(() => {
             </label>
           </div>
 
-          <div v-if="episodeChunks.length > 1" class="chunk-tabs h-scroll">
+          <div v-if="episodeChunks.length > 1" class="chunk-tabs">
             <button
               v-for="(ch, idx) in episodeChunks"
               :key="ch.label"
@@ -1051,6 +1066,8 @@ onBeforeUnmount(() => {
   max-height: calc(100vh - var(--header-height) - 36px);
   display: flex;
   flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .ep-panel-head {
@@ -1079,6 +1096,9 @@ onBeforeUnmount(() => {
 }
 
 .chunk-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
   margin-bottom: 10px;
 }
@@ -1102,7 +1122,6 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 8px;
-  overflow-y: auto;
   padding-right: 2px;
 }
 

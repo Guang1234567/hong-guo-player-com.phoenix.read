@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { ref, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, type HotSearch, type SeriesSummary } from '@/api/client'
 import { libraryStore } from '@/stores/history'
 import DramaCard from '@/components/DramaCard.vue'
+import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
 import { Flame, Search } from 'lucide-vue-next'
 
 defineOptions({ name: 'SearchView' })
@@ -34,7 +35,6 @@ const hot = ref<HotSearch | null>(null)
 const hotLoading = ref(false)
 
 const sentinel = ref<HTMLElement | null>(null)
-let observer: IntersectionObserver | null = null
 
 async function loadHot() {
   if (hot.value) return
@@ -93,30 +93,11 @@ async function runSearch(q: string, reset = true) {
   }
 }
 
-function maybeLoadMore() {
-  if (!hasMore.value || loadingMore.value || loading.value || !items.value.length) return
-  runSearch(currentQuery.value, false)
-}
-
-function ensureObserver() {
-  if (!sentinel.value) return
-  observer?.disconnect()
-  observer = new IntersectionObserver(
-    (entries) => {
-      if (entries.some((en) => en.isIntersecting)) maybeLoadMore()
-    },
-    { root: null, rootMargin: '240px 0px', threshold: 0 },
-  )
-  observer.observe(sentinel.value)
-}
-
-watch(sentinel, ensureObserver)
-
-onMounted(ensureObserver)
-
-onBeforeUnmount(() => {
-  observer?.disconnect()
-  observer = null
+const { spinVisible } = useInfiniteScroll({
+  sentinel,
+  count: computed(() => items.value.length),
+  can: () => hasMore.value && !loadingMore.value && !loading.value && items.value.length > 0,
+  onLoadMore: () => runSearch(currentQuery.value, false),
 })
 
 function pickFilter(val: string) {
@@ -193,11 +174,9 @@ onMounted(() => {
 
         <div ref="sentinel" class="list-sentinel" />
 
-        <div v-if="loadingMore" class="list-footer">
-          <span class="list-spinner" aria-label="加载中" />
-        </div>
-        <div v-else-if="!hasMore && items.length" class="list-footer list-end">
-          ------- 没有更多了 -------
+        <div class="list-footer">
+          <span v-show="spinVisible" class="list-spinner" aria-label="加载中" />
+          <span v-if="!loadingMore && !hasMore && items.length" class="list-end">------- 没有更多了 -------</span>
         </div>
       </template>
     </template>
@@ -375,17 +354,19 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  min-height: 44px;
-  padding: 16px 0 8px;
+  height: 44px;
+  margin: 16px 0 8px;
 }
 
 .list-end {
   color: var(--text-muted);
   font-size: 13px;
+  line-height: 22px;
   letter-spacing: 0.02em;
 }
 
 .list-spinner {
+  display: inline-flex;
   width: 22px;
   height: 22px;
   border: 2px solid var(--border);

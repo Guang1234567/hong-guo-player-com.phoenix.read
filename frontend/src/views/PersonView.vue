@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { api, formatCount, type Person, type Work } from '@/api/client'
 import DramaCard from '@/components/DramaCard.vue'
 import CoverImage from '@/components/CoverImage.vue'
+import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
 
 const route = useRoute()
 const userId = computed(() => String(route.params.id || ''))
@@ -16,7 +17,6 @@ const loading = ref(false)
 const loadingMore = ref(false)
 const error = ref('')
 const sentinel = ref<HTMLElement | null>(null)
-let observer: IntersectionObserver | null = null
 let emptyRounds = 0
 
 async function loadPerson(id: string) {
@@ -55,28 +55,11 @@ async function loadMore() {
   }
 }
 
-function maybeLoadMore() {
-  if (!hasMore.value || loadingMore.value || loading.value || !works.value.length) return
-  loadMore()
-}
-
-function ensureObserver() {
-  if (!sentinel.value) return
-  observer?.disconnect()
-  observer = new IntersectionObserver(
-    (entries) => {
-      if (entries.some((en) => en.isIntersecting)) maybeLoadMore()
-    },
-    { root: null, rootMargin: '240px 0px', threshold: 0 },
-  )
-  observer.observe(sentinel.value)
-}
-
-watch(sentinel, ensureObserver)
-onMounted(ensureObserver)
-onBeforeUnmount(() => {
-  observer?.disconnect()
-  observer = null
+const { spinVisible } = useInfiniteScroll({
+  sentinel,
+  count: computed(() => works.value.length),
+  can: () => hasMore.value && !loadingMore.value && !loading.value && works.value.length > 0,
+  onLoadMore: () => loadMore(),
 })
 
 watch(userId, (id) => loadPerson(id), { immediate: true })
@@ -124,11 +107,9 @@ watch(userId, (id) => loadPerson(id), { immediate: true })
         </div>
         <div ref="sentinel" class="list-sentinel" />
 
-        <div v-if="loadingMore" class="list-footer">
-          <span class="list-spinner" aria-label="加载中" />
-        </div>
-        <div v-else-if="!hasMore && works.length" class="list-footer list-end">
-          ------- 没有更多了 -------
+        <div class="list-footer">
+          <span v-show="spinVisible" class="list-spinner" aria-label="加载中" />
+          <span v-if="!loadingMore && !hasMore && works.length" class="list-end">------- 没有更多了 -------</span>
         </div>
       </template>
     </template>

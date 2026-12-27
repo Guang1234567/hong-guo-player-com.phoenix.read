@@ -221,17 +221,19 @@ img {
   display: flex;
   align-items: center;
   justify-content: center;
-  min-height: 44px;
-  padding: 16px 0 8px;
+  height: 44px;
+  margin: 16px 0 8px;
 }
 
 .list-end {
   color: var(--text-muted);
   font-size: 13px;
+  line-height: 22px;
   letter-spacing: 0.02em;
 }
 
 .list-spinner {
+  display: inline-flex;
   width: 22px;
   height: 22px;
   border: 2px solid var(--border);

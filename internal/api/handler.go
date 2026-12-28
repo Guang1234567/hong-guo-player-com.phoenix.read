@@ -170,7 +170,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/stream/{token}", s.handleStream)
 	// 方案 B 虚拟可寻址 MP4：原生 <video>.src 直喂，按需 Range 回源解密。
 	mux.HandleFunc("GET /api/vmp4/play/{token}", s.handleVMP4Play)
-	mux.HandleFunc("GET /api/vmp4/download/{token}", s.handleVMP4Download)
+	mux.HandleFunc("GET /api/download/{token}", s.handleDownload)
 	// vff ffmpeg 库路线：库内解密 + 库内 remux 成 fMP4 流，与 vmp4 并行可切换。
 	mux.HandleFunc("GET /api/vff/play/{token}", s.handleVFFPlay)
 	// vffgo 纯 Go 直喂：独立随机端口子 mux，控制面会话建立/释放。与 Wails binding 并列两出口。
@@ -1553,8 +1553,8 @@ func (s *Server) handleVMP4Play(w http.ResponseWriter, r *http.Request) {
 	s.media.ServeVMP4Play(w, r, r.PathValue("token"))
 }
 
-func (s *Server) handleVMP4Download(w http.ResponseWriter, r *http.Request) {
-	s.media.ServeVMP4Download(w, r, r.PathValue("token"))
+func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
+	s.media.ServeDownload(w, r, r.PathValue("token"))
 }
 
 func (s *Server) handleVFFPlay(w http.ResponseWriter, r *http.Request) {

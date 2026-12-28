@@ -2,6 +2,7 @@ package media
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"time"
 
@@ -102,4 +103,10 @@ func (s *Service) OpenVffGoSession(ctx context.Context, token string) (mediaURL,
 // CloseVffGoSession 释放 vffgo 外壳会话：关闭 listener 并摘除句柄；内核会话与缓存不清。
 func (s *Service) CloseVffGoSession(token string) {
 	s.vffgoCore.CloseSession(token)
+}
+
+// DownloadVffGoOriginalShell 复用 vffgo 原壳计划把整集明文流式写入 w，返回上游原长。
+// 壳（盒边界/偏移/间隙/总长度）原样保留，仅头部补丁 + span 就地解密，不重建 moov。
+func (s *Service) DownloadVffGoOriginalShell(ctx context.Context, entry *streamEntry, w io.Writer) (int64, error) {
+	return s.vffgoCore.DownloadOriginalShell(ctx, toVffGoSource(entry), w)
 }

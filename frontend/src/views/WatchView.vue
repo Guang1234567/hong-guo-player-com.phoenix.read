@@ -451,7 +451,7 @@ async function doDownload() {
   if (!s || !series.value || !currentEpisode.value || downloading.value) return
   downloading.value = true
   try {
-    const res = await api.downloadVMP4(s.token, {
+    const res = await api.downloadEpisode(s.token, {
       title: series.value.title,
       seriesId: series.value.id,
       ep: String(currentEpisode.value.number),

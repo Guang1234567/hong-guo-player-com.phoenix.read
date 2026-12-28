@@ -394,6 +394,13 @@ export const api = {
   clearCache: () => request<{ ok: boolean }>('/api/cache/clear', { method: 'POST' }),
   resetRoute: (family: string) => request<{ ok: boolean }>(`/api/reset/${family}`, { method: 'POST' }),
 
+  // vffgo 会话控制面：建会话（开独立随机端口子 mux，返回媒体绝对地址与会话 token）/ 释放会话。
+  // 走 HTTP 而非 Wails binding，纯浏览器环境同样可用。
+  vffgoOpenSession: (token: string) =>
+    request<{ token: string; media_url: string }>(`/api/vffgo/open_session/${encodeURIComponent(token)}`),
+  vffgoCloseSession: (token: string) =>
+    request<{ ok: boolean }>(`/api/vffgo/close_session/${encodeURIComponent(token)}`, { method: 'POST' }),
+
   discover: (channel = '推荐', cursor = '', refresh = false) =>
     request<Page<SeriesSummary>>(`/api/discover${qs({ channel, cursor, refresh: refresh ? 1 : undefined })}`),
 

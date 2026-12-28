@@ -95,7 +95,7 @@ func (b vffgoBackend) Admit(src vffgo.Source) (bool, int, string) {
 }
 
 // OpenVffGoSession 建立一条 vffgo 外壳会话：按主表 entry 快照开独立随机端口子 mux，
-// 返回媒体绝对地址与会话 token。转发给子包 Manager；api/binding 经此门面调用。
+// 返回媒体绝对地址与会话 token。转发给子包 Manager；api 控制面经此门面调用。
 func (s *Service) OpenVffGoSession(ctx context.Context, token string) (mediaURL, sessionToken string, err error) {
 	return s.vffgoCore.OpenSession(ctx, token)
 }

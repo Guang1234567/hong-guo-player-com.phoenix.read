@@ -331,7 +331,7 @@ const canSwitchRemux = computed(
 const canVffMse = computed(() => !!activeStream.value?.vffmse_url)
 // 纯 TS 本地组片双 SB 全局轴：资格基于直连上游 URL，不依赖 vffmse_url 后端会话。
 const canVffMseTs = computed(() => canAttemptDualGlobalTs(activeStream.value as StreamOption | null))
-// vffgo 独立端口直喂：binding OpenSession(stream.token) 建会话，资格基于直喂口径 + 流上 token。
+// vffgo 独立端口直喂：HTTP vffgoOpenSession(stream.token) 建会话，资格基于直喂口径 + 流上 token。
 const canVffgo = computed(
   () => !!activeStream.value && canAttemptVffgo(activeStream.value),
 )

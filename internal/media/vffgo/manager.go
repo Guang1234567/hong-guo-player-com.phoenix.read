@@ -16,7 +16,7 @@ const vffgoSessionTTL = 30 * time.Minute
 
 // Manager 聚合一条 vffgo 直喂链路所需的全部内部状态：密文 chunk 二级缓存、原样代理计划表、
 // 独立随机端口会话外壳（route 表 + listener）。它由 media 父包适配层持有并注入 Backend
-// 适配；api/binding 只经 media 门面转发，不直接接触本子包。
+// 适配；api 控制面只经 media 门面转发，不直接接触本子包。
 type Manager struct {
 	backend Backend
 

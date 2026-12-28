@@ -40,7 +40,6 @@ type app struct {
 	logger         *log.Logger
 	apiSrv         *api.Server
 	mediaSvc       *media.Service
-	vffGoBinding   *vffGoBinding
 	webviewDataDir string
 }
 
@@ -64,9 +63,6 @@ func main() {
 	w := application.New(application.Options{
 		Name:        "hong-guo-player",
 		Description: "红果短剧第三方播放器（Wails3）",
-		Services: []application.Service{
-			application.NewService(a.vffGoBinding),
-		},
 		Assets: application.AssetOptions{
 			// 同源路由：/api 由后端服务处理，其余路径交由前端静态资源（含 SPA 历史回退）。
 			Handler: handler,
@@ -153,7 +149,6 @@ func newApp() (*app, error) {
 		logger:         logger,
 		apiSrv:         apiSrv,
 		mediaSvc:       mediaSvc,
-		vffGoBinding:   &vffGoBinding{mediaSvc: mediaSvc},
 		webviewDataDir: webviewDataDir,
 	}, nil
 }

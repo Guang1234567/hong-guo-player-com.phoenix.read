@@ -19,6 +19,7 @@ import (
 	"github.com/beilunyang/openhongguo/sdk"
 	"github.com/beilunyang/openhongguo/sdk/model"
 
+	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/hgcomment"
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media"
 )
 
@@ -36,6 +37,8 @@ type Server struct {
 	media  *media.Service
 	cache  *ttlCache
 	logger *log.Logger
+
+	comments *hgcomment.Client
 }
 
 // Config configures the API Server.
@@ -78,6 +81,7 @@ func NewServer(cfg Config) (*Server, error) {
 		media:        cfg.Media,
 		cache:        newTTLCache(512),
 		logger:       logger,
+		comments:     hgcomment.NewClient(cfg.ProfilePath),
 	}
 	// Load persisted signer settings if env/flag did not override them.
 	if s.signerURL == "" && s.settingsPath != "" {
@@ -146,6 +150,12 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/series/{id}/seasons", s.handleSeasons)
 	mux.HandleFunc("GET /api/series/{id}/recommend", s.handleSeriesRecommend)
 	mux.HandleFunc("GET /api/series/{seriesId}/episodes/{episodeId}/danmaku", s.handleDanmaku)
+
+	// Comments / replies
+	mux.HandleFunc("GET /api/series/{seriesId}/episodes/{episodeId}/comments", s.handleEpisodeComments)
+	mux.HandleFunc("GET /api/series/{seriesId}/comments", s.handleSeriesComments)
+	mux.HandleFunc("GET /api/series/{seriesId}/episodes/{episodeId}/comments/{commentId}/replies", s.handleEpisodeCommentReplies)
+	mux.HandleFunc("GET /api/series/{seriesId}/comments/{commentId}/replies", s.handleSeriesCommentReplies)
 
 	// Person / Actor
 	mux.HandleFunc("GET /api/person/{id}", s.handlePerson)
@@ -951,6 +961,58 @@ func (s *Server) handleDanmaku(w http.ResponseWriter, r *http.Request) {
 		Cursor:  q.Get("cursor"),
 		StartMs: startMs,
 	})
+	if err != nil {
+		writeSDKError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func (s *Server) handleEpisodeComments(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	seriesID := r.PathValue("seriesId")
+	episodeID := r.PathValue("episodeId")
+	page, err := s.comments.ListEpisodeComments(ctx, seriesID, episodeID, r.URL.Query().Get("cursor"))
+	if err != nil {
+		writeSDKError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func (s *Server) handleSeriesComments(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	seriesID := r.PathValue("seriesId")
+	page, err := s.comments.ListSeriesComments(ctx, seriesID, r.URL.Query().Get("cursor"))
+	if err != nil {
+		writeSDKError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func (s *Server) handleEpisodeCommentReplies(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	seriesID := r.PathValue("seriesId")
+	episodeID := r.PathValue("episodeId")
+	commentID := r.PathValue("commentId")
+	page, err := s.comments.ListEpisodeReplies(ctx, seriesID, episodeID, commentID, r.URL.Query().Get("cursor"))
+	if err != nil {
+		writeSDKError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func (s *Server) handleSeriesCommentReplies(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	seriesID := r.PathValue("seriesId")
+	commentID := r.PathValue("commentId")
+	page, err := s.comments.ListSeriesReplies(ctx, seriesID, commentID, r.URL.Query().Get("cursor"))
 	if err != nil {
 		writeSDKError(w, err)
 		return

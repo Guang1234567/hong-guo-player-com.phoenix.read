@@ -100,6 +100,27 @@ export interface DanmakuResponse {
   total?: number
 }
 
+export interface Comment {
+  id: string
+  author: string
+  avatar_url?: string
+  text: string
+  created_at?: string
+  likes?: number
+  reply_count?: number
+  score?: string
+  reply_to?: string
+}
+
+export interface CommentPage {
+  items: Comment[]
+  total: number
+  cursor?: string
+  has_more: boolean
+  score?: string
+  score_count?: number
+}
+
 export interface Suggestion {
   /** 搜索框展示文本。 */
   text: string
@@ -411,6 +432,26 @@ export const api = {
       `/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/danmaku?all=1`,
     ),
 
+  episodeComments: (seriesId: string, episodeId: string, cursor = '') =>
+    request<CommentPage>(
+      `/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/comments${qs({ cursor })}`,
+    ),
+
+  seriesComments: (seriesId: string, cursor = '') =>
+    request<CommentPage>(
+      `/api/series/${encodeURIComponent(seriesId)}/comments${qs({ cursor })}`,
+    ),
+
+  episodeCommentReplies: (seriesId: string, episodeId: string, commentId: string, cursor = '') =>
+    request<CommentPage>(
+      `/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/comments/${encodeURIComponent(commentId)}/replies${qs({ cursor })}`,
+    ),
+
+  seriesCommentReplies: (seriesId: string, commentId: string, cursor = '') =>
+    request<CommentPage>(
+      `/api/series/${encodeURIComponent(seriesId)}/comments/${encodeURIComponent(commentId)}/replies${qs({ cursor })}`,
+    ),
+
   person: (id: string) => request<Person>(`/api/person/${encodeURIComponent(id)}`),
 
   personWorks: (id: string, cursor = '') =>
@@ -452,6 +493,25 @@ export function formatDuration(sec?: number): string {
   const m = Math.floor(sec / 60)
   const s = Math.floor(sec % 60)
   return `${m}:${String(s).padStart(2, '0')}`
+}
+
+/** 评论相对时间：刚刚 / n分钟前 / n小时前 / n天前 / 日期。零时间返回空。 */
+export function formatAgo(iso?: string): string {
+  if (!iso || iso.startsWith('0001-')) return ''
+  const t = new Date(iso)
+  if (Number.isNaN(t.getTime())) return ''
+  const diff = Date.now() - t.getTime()
+  if (diff < 60_000) return '刚刚'
+  const minutes = Math.floor(diff / 60_000)
+  if (minutes < 60) return `${minutes}分钟前`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return `${hours}小时前`
+  const days = Math.floor(hours / 24)
+  if (days < 30) return `${days}天前`
+  const d = t
+  const md = `${d.getMonth() + 1}月${d.getDate()}日`
+  if (d.getFullYear() === new Date().getFullYear()) return md
+  return `${d.getFullYear()}-${md}`
 }
 
 export function formatBytes(bytes: number): string {

@@ -1096,7 +1096,7 @@ function switchEngine(mode: PlayerMode): void {
   void loadIntoSlot(slot, stream, snapshot, target)
 }
 
-defineExpose({ getCurrentTime, currentMode, switchEngine, isPaused })
+defineExpose({ getCurrentTime, currentMode, switchEngine, isPaused, seekTo })
 
 function resetHoldSpeed() {
   if (holdRightTimer) {

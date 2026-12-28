@@ -24,6 +24,7 @@ import type { PlayerMode } from '@/media/playerSession'
 import { canAttemptDualGlobalTs } from '@/media/vffmse/dual_buf_global_ts/player'
 import { canAttemptVffgo } from '@/media/direct/vffgo/player'
 import CoverImage from '@/components/CoverImage.vue'
+import { splitSpans, type DmSpan } from '@/components/danmaku/emoji'
 import {
   Bookmark,
   BookmarkCheck,
@@ -59,6 +60,9 @@ const nextPlayback = ref<PlaybackInfo | null>(null)
 const nextEpisodeForPreload = ref<Episode | null>(null)
 
 const danmakuList = ref<Danmaku[]>([])
+const danmakuTotal = ref(0)
+const currentSec = ref(0)
+const activePanel = ref<'episodes' | 'danmaku'>('episodes')
 const danmakuEnabled = computed({
   get: () => prefsStore.danmakuEnabled,
   set: (v: boolean) => {
@@ -428,11 +432,14 @@ async function selectEpisode(ep: Episode, refresh = false) {
 
   // Load danmaku in background
   const sid = seriesId.value
+  danmakuTotal.value = 0
+  currentSec.value = 0
   api
     .danmaku(sid, ep.id)
     .then((res) => {
       if (currentEpisode.value?.id === ep.id) {
         danmakuList.value = (res.items || []).sort((a, b) => a.offset_ms - b.offset_ms)
+        danmakuTotal.value = res.total || 0
       }
     })
     .catch(() => {})
@@ -521,6 +528,7 @@ function toggleFavorite() {
 }
 
 function onPlayerTimeUpdate(sec: number, dur: number) {
+  currentSec.value = sec
   const now = Date.now()
   if (now - lastSavedAt > 4000 && series.value && currentEpisode.value) {
     lastSavedAt = now
@@ -535,6 +543,23 @@ function onPlayerTimeUpdate(sec: number, dur: number) {
       duration: Math.floor(dur || currentEpisode.value.duration_seconds || 0),
     })
   }
+}
+
+function dmClock(ms: number): string {
+  return formatDuration(ms / 1000)
+}
+
+function dmSpans(text: string): DmSpan[] {
+  return splitSpans(text)
+}
+
+function dmNear(d: Danmaku): boolean {
+  const t = d.offset_ms / 1000
+  return currentSec.value > 0 && t >= currentSec.value - 2 && t <= currentSec.value + 3
+}
+
+function seekDanmaku(ms: number): void {
+  playerRef.value?.seekTo?.(ms / 1000)
 }
 
 watch(
@@ -780,73 +805,126 @@ onBeforeUnmount(() => {
 
         <!-- Right: Episode Selector Panel -->
         <aside ref="panelRef" class="episodes-panel">
-          <div class="ep-panel-head">
-            <div class="ep-head-left">
-              <h2>选集</h2>
-              <span class="ep-count">
-                {{ currentEpisode ? `${currentEpisode.number} / ` : '' }}{{ episodes.length }} 集
-              </span>
-            </div>
-            <label class="toggle-label">
-              <input v-model="autoNext" type="checkbox" />
-              无缝连播
-            </label>
-          </div>
-
-          <div v-if="episodeChunks.length > 1" class="chunk-tabs">
+          <div class="panel-tabs">
             <button
-              v-for="(ch, idx) in episodeChunks"
-              :key="ch.label"
-              class="chunk-tab"
-              :class="{ active: activeChunk === idx }"
-              @click="activeChunk = idx"
+              class="panel-tab"
+              :class="{ active: activePanel === 'episodes' }"
+              @click="activePanel = 'episodes'"
             >
-              {{ ch.label }}
+              选集
+            </button>
+            <button
+              class="panel-tab"
+              :class="{ active: activePanel === 'danmaku' }"
+              @click="activePanel = 'danmaku'"
+            >
+              弹幕{{ danmakuTotal || danmakuList.length ? ` ${danmakuTotal || danmakuList.length}` : '' }}
             </button>
           </div>
 
-          <div class="ep-grid">
-            <button
-              v-for="ep in visibleEpisodes"
-              :key="ep.id"
-              class="ep-btn"
-              :class="{
-                active: currentEpisode?.id === ep.id,
-                disabled: !ep.playable,
-              }"
-              :disabled="!ep.playable"
-              :title="ep.title || `第 ${ep.number} 集`"
-              @click="resumeSeconds = 0; selectEpisode(ep)"
-            >
-              <span class="ep-num">{{ ep.number }}</span>
-              <span v-if="ep.duration_seconds" class="ep-dur">{{ formatDuration(ep.duration_seconds) }}</span>
-            </button>
-          </div>
-
-          <section v-if="recommends.length" class="side-recs">
-            <h3 class="side-recs-title">同类型漫剧推荐</h3>
-            <RouterLink
-              v-for="item in recommends"
-              :key="item.id"
-              :to="`/watch/${item.id}`"
-              class="side-rec-row"
-            >
-              <span class="side-rec-cover">
-                <CoverImage
-                  :src="item.cover_url"
-                  :alt="item.title"
-                  :fallback-text="item.title.slice(0, 2)"
-                />
-              </span>
-              <span class="side-rec-meta">
-                <span class="side-rec-title" :title="item.title">{{ item.title }}</span>
-                <span class="side-rec-sub">
-                  <span v-if="item.episode_count">全{{ item.episode_count }}集</span>
-                  <span v-if="item.score" class="side-rec-score">{{ item.score }}</span>
+          <div v-if="activePanel === 'episodes'">
+            <div class="ep-panel-head">
+              <div class="ep-head-left">
+                <h2>选集</h2>
+                <span class="ep-count">
+                  {{ currentEpisode ? `${currentEpisode.number} / ` : '' }}{{ episodes.length }} 集
                 </span>
+              </div>
+              <label class="toggle-label">
+                <input v-model="autoNext" type="checkbox" />
+                无缝连播
+              </label>
+            </div>
+
+            <div v-if="episodeChunks.length > 1" class="chunk-tabs">
+              <button
+                v-for="(ch, idx) in episodeChunks"
+                :key="ch.label"
+                class="chunk-tab"
+                :class="{ active: activeChunk === idx }"
+                @click="activeChunk = idx"
+              >
+                {{ ch.label }}
+              </button>
+            </div>
+
+            <div class="ep-grid">
+              <button
+                v-for="ep in visibleEpisodes"
+                :key="ep.id"
+                class="ep-btn"
+                :class="{
+                  active: currentEpisode?.id === ep.id,
+                  disabled: !ep.playable,
+                }"
+                :disabled="!ep.playable"
+                :title="ep.title || `第 ${ep.number} 集`"
+                @click="resumeSeconds = 0; selectEpisode(ep)"
+              >
+                <span class="ep-num">{{ ep.number }}</span>
+                <span v-if="ep.duration_seconds" class="ep-dur">{{ formatDuration(ep.duration_seconds) }}</span>
+              </button>
+            </div>
+
+            <section v-if="recommends.length" class="side-recs">
+              <h3 class="side-recs-title">同类型漫剧推荐</h3>
+              <RouterLink
+                v-for="item in recommends"
+                :key="item.id"
+                :to="`/watch/${item.id}`"
+                class="side-rec-row"
+              >
+                <span class="side-rec-cover">
+                  <CoverImage
+                    :src="item.cover_url"
+                    :alt="item.title"
+                    :fallback-text="item.title.slice(0, 2)"
+                  />
+                </span>
+                <span class="side-rec-meta">
+                  <span class="side-rec-title" :title="item.title">{{ item.title }}</span>
+                  <span class="side-rec-sub">
+                    <span v-if="item.episode_count">全{{ item.episode_count }}集</span>
+                    <span v-if="item.score" class="side-rec-score">{{ item.score }}</span>
+                  </span>
+                </span>
+              </RouterLink>
+            </section>
+          </div>
+
+          <div v-if="activePanel === 'danmaku'" class="dm-panel">
+            <div class="dm-toolbar">
+              <span class="dm-count">
+                共 {{ danmakuTotal || danmakuList.length }} 条 · 已获取 {{ danmakuList.length }} 条
               </span>
-            </RouterLink>
-          </section>
+              <button
+                class="dm-toggle"
+                :class="{ on: danmakuEnabled }"
+                @click="danmakuEnabled = !danmakuEnabled"
+              >
+                屏幕弹幕 {{ danmakuEnabled ? '开' : '关' }}
+              </button>
+            </div>
+            <div v-if="danmakuList.length" class="dm-list">
+              <button
+                v-for="(d, i) in danmakuList"
+                :key="d.id || i"
+                class="dm-row"
+                :class="{ near: dmNear(d) }"
+                @click="seekDanmaku(d.offset_ms)"
+              >
+                <span class="dm-time">{{ dmClock(d.offset_ms) }}</span>
+                <span class="dm-text">
+                  <template v-for="(span, si) in dmSpans(d.text)" :key="si">
+                    <span v-if="span.kind === 'emoji'" class="dm-emoji">{{ span.value }}</span>
+                    <template v-else>{{ span.value }}</template>
+                  </template>
+                </span>
+                <span v-if="d.likes && d.likes > 0" class="dm-likes">♡ {{ d.likes }}</span>
+              </button>
+            </div>
+            <div v-else class="dm-empty">本集暂无弹幕</div>
+          </div>
         </aside>
       </div>
     </template>
@@ -1078,6 +1156,137 @@ onBeforeUnmount(() => {
   flex-direction: column;
   min-height: 0;
   overflow-y: auto;
+}
+
+.panel-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 12px;
+}
+
+.panel-tab {
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  background: transparent;
+  white-space: nowrap;
+}
+
+.panel-tab:hover {
+  background: var(--bg-hover);
+}
+
+.panel-tab.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.dm-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+}
+
+.dm-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.dm-toggle {
+  flex: none;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  white-space: nowrap;
+}
+
+.dm-toggle.on {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.dm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.dm-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid transparent;
+  text-align: left;
+  transition: background-color 0.15s, border-color 0.15s;
+}
+
+.dm-row:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.dm-row.near {
+  background: var(--accent-soft);
+}
+
+.dm-row.near .dm-text {
+  color: var(--accent);
+}
+
+.dm-time {
+  flex: none;
+  width: 42px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.dm-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.dm-emoji {
+  font-size: 1.3em;
+  vertical-align: -0.15em;
+}
+
+.dm-likes {
+  flex: none;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.dm-empty {
+  padding: 32px 0;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-muted);
 }
 
 .ep-panel-head {

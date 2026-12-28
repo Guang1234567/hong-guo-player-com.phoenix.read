@@ -23,7 +23,7 @@ import SeamlessPlayer from '@/components/SeamlessPlayer.vue'
 import type { PlayerMode } from '@/media/playerSession'
 import { canAttemptDualGlobalTs } from '@/media/vffmse/dual_buf_global_ts/player'
 import { canAttemptVffgo } from '@/media/direct/vffgo/player'
-import DramaCard from '@/components/DramaCard.vue'
+import CoverImage from '@/components/CoverImage.vue'
 import {
   Bookmark,
   BookmarkCheck,
@@ -822,23 +822,33 @@ onBeforeUnmount(() => {
               <span v-if="ep.duration_seconds" class="ep-dur">{{ formatDuration(ep.duration_seconds) }}</span>
             </button>
           </div>
+
+          <section v-if="recommends.length" class="side-recs">
+            <h3 class="side-recs-title">同类型漫剧推荐</h3>
+            <RouterLink
+              v-for="item in recommends"
+              :key="item.id"
+              :to="`/watch/${item.id}`"
+              class="side-rec-row"
+            >
+              <span class="side-rec-cover">
+                <CoverImage
+                  :src="item.cover_url"
+                  :alt="item.title"
+                  :fallback-text="item.title.slice(0, 2)"
+                />
+              </span>
+              <span class="side-rec-meta">
+                <span class="side-rec-title" :title="item.title">{{ item.title }}</span>
+                <span class="side-rec-sub">
+                  <span v-if="item.episode_count">全{{ item.episode_count }}集</span>
+                  <span v-if="item.score" class="side-rec-score">{{ item.score }}</span>
+                </span>
+              </span>
+            </RouterLink>
+          </section>
         </aside>
       </div>
-
-      <!-- Related Recommendations -->
-      <section v-if="recommends.length" class="rec-section">
-        <h2 class="rec-title">更多好剧推荐</h2>
-        <div class="drama-grid">
-          <DramaCard
-            v-for="item in recommends"
-            :key="item.id"
-            :id="item.id"
-            :title="item.title"
-            :cover-url="item.cover_url"
-            :episode-count="item.episode_count"
-          />
-        </div>
-      </section>
     </template>
 
     <div v-if="toastText" class="toast-pill">{{ toastText }}</div>
@@ -1174,13 +1184,76 @@ onBeforeUnmount(() => {
   margin-top: 2px;
 }
 
-.rec-section {
-  margin-top: 32px;
+.side-recs {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
-.rec-title {
-  margin: 0 0 16px;
-  font-size: 18px;
+.side-recs-title {
+  margin: 0 0 2px;
+  font-size: 14px;
   font-weight: 700;
+}
+
+.side-rec-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  transition: background-color 0.15s, border-color 0.15s;
+}
+
+.side-rec-row:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.side-rec-cover {
+  width: 44px;
+  height: 58px;
+  flex: none;
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg-elevated);
+}
+
+.side-rec-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.side-rec-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.side-rec-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.side-rec-score {
+  color: var(--amber);
 }
 </style>

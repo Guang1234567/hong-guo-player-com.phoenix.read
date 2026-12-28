@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -76,7 +77,7 @@ func NewServer(cfg Config) (*Server, error) {
 		mediaBase:    strings.TrimSpace(cfg.MediaBase),
 		media:        cfg.Media,
 		cache:        newTTLCache(512),
-		logger:        logger,
+		logger:       logger,
 	}
 	// Load persisted signer settings if env/flag did not override them.
 	if s.signerURL == "" && s.settingsPath != "" {
@@ -606,6 +607,18 @@ type episodeDTO struct {
 	DurationSeconds int `json:"duration_seconds,omitempty"`
 }
 
+// summaryDTO 在 SDK SeriesSummary 上补评分/热度文案；SDK 缓存模型不可改，
+// 这里内嵌原结构再平铺附加字段，JSON 字段与上游保持一致。
+type summaryDTO struct {
+	model.SeriesSummary
+	Score string `json:"score,omitempty"`
+}
+
+type recommendDTO struct {
+	CellTitle string       `json:"cell_title,omitempty"`
+	Items     []summaryDTO `json:"items"`
+}
+
 func (s *Server) handleSeriesDetail(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
@@ -666,15 +679,214 @@ func (s *Server) handleSeriesRecommend(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	id := r.PathValue("id")
 	val, err := s.cache.GetOrLoad(ctx, "recommend:"+id, 10*time.Minute, false, func(ctx context.Context) (any, error) {
-		return s.getClient().SeriesRecommend(ctx, id)
+		return s.resolveComicRecommend(ctx, id)
 	})
 	if err != nil {
 		writeSDKError(w, err)
 		return
 	}
-	rec := val.(*model.Recommend)
-	s.prefetchSummaryCovers(rec.Items)
+	rec := val.(*recommendDTO)
+	covers := make([]model.SeriesSummary, len(rec.Items))
+	for i, it := range rec.Items {
+		covers[i] = it.SeriesSummary
+	}
+	s.prefetchSummaryCovers(covers)
 	writeJSON(w, http.StatusOK, rec)
+}
+
+// 漫剧推荐：最多展示条数，与 MyDouyin 的 MaxComicRecCount 对齐。
+const maxComicRecCount = 12
+
+// comicDiscoverChannel 是兜底补足漫剧候选的发现频道名。
+const comicDiscoverChannel = "漫剧"
+
+// comicRecPriority 标记候选来源，决定回填后保留条目的先后顺序。
+type comicRecCandidate struct {
+	item model.SeriesSummary
+	prio int
+}
+
+// resolveComicRecommend 聚合同类型漫剧推荐（对齐 MyDouyin resolveComicRecs）：
+// 同类漫剧搜索 → 通用推荐里的漫剧 → 漫剧频道兜底；回填详情后只保留漫剧。
+func (s *Server) resolveComicRecommend(ctx context.Context, seriesID string) (*recommendDTO, error) {
+	client := s.getClient()
+
+	// 先取当前剧详情作为同类检索词来源，避免与候选抓取并发读写 current。
+	current, _ := client.GetSeries(ctx, seriesID)
+	query := comicGenreKeyword(current)
+
+	var (
+		recommends    []model.SeriesSummary
+		searchHits    []model.SeriesSummary
+		discoverItems []model.SeriesSummary
+		wg            sync.WaitGroup
+	)
+
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		if rec, err := client.SeriesRecommend(ctx, seriesID); err == nil && rec != nil {
+			recommends = rec.Items
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if query == "" {
+			return
+		}
+		if page, err := client.Search(ctx, query, sdk.SearchOptions{
+			Filters: []string{sdk.SearchFilterComic},
+		}); err == nil && page != nil {
+			searchHits = page.Items
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if page, err := client.Discover(ctx, sdk.DiscoverOptions{Channel: comicDiscoverChannel}); err == nil && page != nil {
+			discoverItems = page.Items
+		}
+	}()
+	wg.Wait()
+
+	// 按优先级合并、去重、排除当前剧自身。prio 0/2 来自上游已分类的漫剧
+	// 频道（类型搜索、漫剧 Discover），prio 1 是通用推荐需回填判型。
+	ordered := make([]comicRecCandidate, 0, len(searchHits)+len(recommends)+len(discoverItems))
+	seen := map[string]bool{}
+	add := func(item model.SeriesSummary, prio int) {
+		if item.ID == "" || item.ID == seriesID || seen[item.ID] {
+			return
+		}
+		seen[item.ID] = true
+		ordered = append(ordered, comicRecCandidate{item: item, prio: prio})
+	}
+	for _, it := range searchHits {
+		add(it, 0)
+	}
+	for _, it := range recommends {
+		add(it, 1)
+	}
+	for _, it := range discoverItems {
+		add(it, 2)
+	}
+
+	out := make([]summaryDTO, 0, maxComicRecCount)
+	if len(ordered) == 0 {
+		return &recommendDTO{Items: out}, nil
+	}
+
+	// 回填详情以补全标题/封面/集数/分类，并供通用推荐这一路判型；
+	// 列表 Summary 不下发类型字段。回填失败不丢条目，退回上游已分类结果。
+	ids := make([]string, 0, len(ordered))
+	for _, c := range ordered {
+		ids = append(ids, c.item.ID)
+	}
+	byID := map[string]model.Series{}
+	if details, err := client.GetSeriesBatch(ctx, ids); err == nil {
+		for _, d := range details {
+			if d.Series != nil && d.Series.ID != "" {
+				byID[d.Series.ID] = *d.Series
+			}
+		}
+	}
+
+	for _, c := range ordered {
+		if len(out) >= maxComicRecCount {
+			break
+		}
+		det, ok := byID[c.item.ID]
+		// 仅通用推荐这一路需要回填判型；其余两路信任上游漫剧分类。
+		if c.prio == 1 && ok && !isMotionComic(det) {
+			continue
+		}
+		dto := summaryDTO{SeriesSummary: c.item}
+		if ok {
+			if det.Title != "" {
+				dto.Title = det.Title
+			}
+			if det.CoverURL != "" {
+				dto.CoverURL = det.CoverURL
+			}
+			if det.EpisodeCount > 0 {
+				dto.EpisodeCount = det.EpisodeCount
+			}
+			if det.Category != "" {
+				dto.Category = det.Category
+			}
+			dto.Score = scoreFromSeries(det)
+		}
+		out = append(out, dto)
+	}
+	return &recommendDTO{Items: out}, nil
+}
+
+// scoreFromSeries 优先取详情评分行（如「9.2分」）；无评分行时按热度分格式化兜底，
+// 口径对齐 MyDouyin：评分行空且 Heat>0 才用热度，Heat<=0 留空。
+func scoreFromSeries(s model.Series) string {
+	for _, row := range s.Rows {
+		if row.Kind == model.InfoScore {
+			if t := strings.TrimSpace(row.Text); t != "" {
+				return t
+			}
+		}
+	}
+	return formatHeat(s.Heat)
+}
+
+// formatHeat 热度文案：>=10000 折万保留一位小数，否则原样；<=0 返回空串。
+func formatHeat(heat int64) string {
+	if heat <= 0 {
+		return ""
+	}
+	if heat >= 10000 {
+		return fmt.Sprintf("%.1f万热度", float64(heat)/10000)
+	}
+	return fmt.Sprintf("%d热度", heat)
+}
+
+// comicGenreKeyword 取当前剧首个题材分类标签作为同类漫剧检索词；无可用标签时返回空串。
+func comicGenreKeyword(series *model.Series) string {
+	if series == nil {
+		return ""
+	}
+	for _, row := range series.Rows {
+		if row.Kind != model.InfoCategory {
+			continue
+		}
+		if t := strings.TrimSpace(row.Text); t != "" && !hasComicKeyword(t) {
+			return t
+		}
+	}
+	return ""
+}
+
+// hasComicKeyword 判断文本是否含漫剧/动态漫类关键词（对齐 MyDouyin HasComicKeyword）。
+func hasComicKeyword(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return false
+	}
+	for _, kw := range []string{"漫剧", "动态漫", "动漫", "动画", "ai剧", "ai漫"} {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// isMotionComic 依据回填详情判断是否为漫剧；类型未知时退回标题/分类/标签关键词兜底。
+func isMotionComic(s model.Series) bool {
+	if s.ContentType == model.ContentMotionComic {
+		return true
+	}
+	if hasComicKeyword(s.Title) || hasComicKeyword(s.Category) {
+		return true
+	}
+	for _, row := range s.Rows {
+		if hasComicKeyword(row.Text) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleDanmaku(w http.ResponseWriter, r *http.Request) {

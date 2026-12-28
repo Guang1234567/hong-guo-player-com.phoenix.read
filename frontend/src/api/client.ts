@@ -6,6 +6,7 @@ export interface SeriesSummary {
   episode_count?: number
   author?: string
   category?: string
+  score?: string
 }
 
 export interface InfoRow {

@@ -10,10 +10,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/beilunyang/openhongguo/adapters"
 	"github.com/beilunyang/openhongguo/sdk"
@@ -149,6 +152,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/series/{id}", s.handleSeriesDetail)
 	mux.HandleFunc("GET /api/series/{id}/seasons", s.handleSeasons)
 	mux.HandleFunc("GET /api/series/{id}/recommend", s.handleSeriesRecommend)
+	mux.HandleFunc("GET /api/series/{id}/adaptations", s.handleAdaptations)
 	mux.HandleFunc("GET /api/series/{seriesId}/episodes/{episodeId}/danmaku", s.handleDanmaku)
 
 	// Comments / replies
@@ -629,6 +633,34 @@ type recommendDTO struct {
 	Items     []summaryDTO `json:"items"`
 }
 
+// seasonDTO 在 SDK Season 上补评分/热度/格式标签；口径与 summaryDTO 一致。
+type seasonDTO struct {
+	model.Season
+	Score       string `json:"score,omitempty"`
+	FormatLabel string `json:"format,omitempty"`
+	CreatedAt   time.Time `json:"created_at,omitempty"`
+}
+
+// albumDTO 遮蔽内嵌 Album 的 Seasons，平铺为带 score 的季条目。
+type albumDTO struct {
+	model.Album
+	Seasons []seasonDTO `json:"seasons,omitempty"`
+}
+
+// adaptationDTO 是「同原著不同版」栏目的一条改编作品。
+// 只平铺卡片渲染与排序/分组必需字段；简介、封面过期时间、作者、分类、字数等不下发。
+type adaptationDTO struct {
+	ID           string `json:"id"`
+	Title        string `json:"title"`
+	CoverURL     string `json:"cover_url,omitempty"`
+	EpisodeCount int    `json:"episode_count,omitempty"`
+	Score        string `json:"score,omitempty"`
+	Format       string `json:"format,omitempty"`
+	GroupKey     string `json:"group_key,omitempty"`
+	SeasonIndex  int    `json:"season_index"`
+	CreatedAt    time.Time `json:"created_at,omitempty"`
+}
+
 func (s *Server) handleSeriesDetail(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
@@ -675,7 +707,43 @@ func (s *Server) handleSeasons(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	id := r.PathValue("id")
 	val, err := s.cache.GetOrLoad(ctx, "seasons:"+id, 10*time.Minute, false, func(ctx context.Context) (any, error) {
-		return s.getClient().Seasons(ctx, id)
+		album, err := s.getClient().Seasons(ctx, id)
+		if err != nil || album == nil {
+			return album, err
+		}
+		// 回填详情取评分/热度，口径与推荐区一致：优先详情评分行，无则热度格式化。
+		ids := make([]string, 0, len(album.Seasons))
+		for _, sn := range album.Seasons {
+			if sn.SeriesID != "" {
+				ids = append(ids, sn.SeriesID)
+			}
+		}
+		byID := map[string]model.Series{}
+		if len(ids) > 0 {
+			if details, err := s.getClient().GetSeriesBatch(ctx, ids); err == nil {
+				for _, d := range details {
+					if d.Series != nil && d.Series.ID != "" {
+						byID[d.Series.ID] = *d.Series
+					}
+				}
+			}
+		}
+		out := albumDTO{Album: *album}
+		out.Seasons = make([]seasonDTO, 0, len(album.Seasons))
+		for _, sn := range album.Seasons {
+			dto := seasonDTO{Season: sn}
+			if det, ok := byID[sn.SeriesID]; ok {
+				dto.Score = scoreFromSeries(det)
+				dto.FormatLabel = formatLabel(det)
+				dto.CreatedAt = det.CreatedAt
+			}
+			out.Seasons = append(out.Seasons, dto)
+		}
+		// 最新一季置顶：按季序号降序；序号缺失(0)或相同的保持上游原序。
+		sort.SliceStable(out.Seasons, func(i, j int) bool {
+			return out.Seasons[i].Index > out.Seasons[j].Index
+		})
+		return out, nil
 	})
 	if err != nil {
 		writeSDKError(w, err)
@@ -829,6 +897,418 @@ func (s *Server) resolveComicRecommend(ctx context.Context, seriesID string) (*r
 	return &recommendDTO{Items: out}, nil
 }
 
+// 同栏目最终展示兜底上限，防止上游异常回灌过量条目。
+const maxAdaptationResults = 48
+
+var (
+	adaptBracketTagRe  = regexp.MustCompile(`[\(（\[【][^\)）\]】]{1,20}[\)）\]】]`)
+	adaptSeasonTailRe  = regexp.MustCompile(`(?s)\s*(第\s*[0-9一二三四五六七八九十百]+\s*[季部期]|[0-9]+)\s*$`)
+	adaptVersionTailRe = regexp.MustCompile(`\s*(短剧版|漫剧版|动态漫版|动漫版|真人版|新版|旧版|完整版|精编版|特别篇|番外篇?)\s*$`)
+)
+
+// adaptCoreTitle 剥书名号/括号版本标签/尾部季序与版本尾标，得到同一作品的可比较核心标题。
+func adaptCoreTitle(raw string) string {
+	t := strings.TrimSpace(raw)
+	if t == "" {
+		return ""
+	}
+	for {
+		prev := t
+		t = strings.TrimSpace(adaptBracketTagRe.ReplaceAllString(t, ""))
+		if loc := adaptSeasonTailRe.FindStringIndex(t); loc != nil && loc[0] > 0 {
+			t = strings.TrimSpace(t[:loc[0]])
+		}
+		if loc := adaptVersionTailRe.FindStringIndex(t); loc != nil && loc[0] > 0 {
+			t = strings.TrimSpace(t[:loc[0]])
+		}
+		t = strings.Trim(t, "《》\"'“”‘’-:：·— ")
+		if t == prev {
+			break
+		}
+	}
+	return t
+}
+
+// adaptNormTitleKey 归一化核心标题为小写字母数字串，供跨版本标题比对。
+func adaptNormTitleKey(raw string) string {
+	core := adaptCoreTitle(raw)
+	var b strings.Builder
+	for _, r := range core {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			b.WriteRune(unicode.ToLower(r))
+		}
+	}
+	return b.String()
+}
+
+// adaptSameWorkMatch 判断候选标题是否命中任一归一化标题键：精确相等，
+// 或归一化后双向包含（两侧均不少于 3 个字符，对齐 MyDouyin SameWorkMatch）。
+func adaptSameWorkMatch(cand string, keys []string) bool {
+	ck := adaptNormTitleKey(cand)
+	if ck == "" {
+		return false
+	}
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		if ck == k {
+			return true
+		}
+		if len([]rune(ck)) >= 3 && len([]rune(k)) >= 3 &&
+			(strings.Contains(ck, k) || strings.Contains(k, ck)) {
+			return true
+		}
+	}
+	return false
+}
+
+// adaptCoreWords 从标题提取可用于补充搜索的短核心词：按标点切段，再加前缀片段，
+// 去重去空。完整剧名/小说名召回有限时，短词能捞回标题改写幅度较大的同原著变体。
+func adaptCoreWords(title string) []string {
+	base := adaptCoreTitle(title)
+	if base == "" {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(w string) {
+		w = strings.TrimSpace(w)
+		if r := []rune(w); len(r) >= 2 && !seen[w] {
+			seen[w] = true
+			out = append(out, w)
+		}
+	}
+	for _, seg := range strings.FieldsFunc(base, func(r rune) bool {
+		switch r {
+		case '，', ',', '：', ':', '、', '·', ' ', '-', '—', '！', '？':
+			return true
+		}
+		return false
+	}) {
+		add(seg)
+	}
+	if r := []rune(base); len(r) >= 4 {
+		add(string(r[:4]))
+	}
+	return out
+}
+
+// adaptationsDTO 是「同原著不同版」栏目返回体。
+type adaptationsDTO struct {
+	Items []adaptationDTO `json:"items"`
+}
+
+// resolveAdaptations 聚合同一原著的其他改编版本（对齐 MyDouyin Adaptations 中非本系列季部分）：
+// 按原著短标题/小说名/剧名核心词搜索 → 回填详情 → 按原著 bookID（或标题归一化）判定同原著；
+// 排除当前剧与本系列多季。排序先漫剧后真人短剧，类型内按核心标题聚拢。
+func (s *Server) resolveAdaptations(ctx context.Context, seriesID string) (*adaptationsDTO, error) {
+	out := &adaptationsDTO{Items: []adaptationDTO{}}
+	client := s.getClient()
+	current, err := client.GetSeries(ctx, seriesID)
+	if err != nil || current == nil {
+		return out, nil
+	}
+
+	currentBookID := strings.TrimSpace(current.RelatedNovelBookID)
+	if current.Novel != nil && currentBookID == "" {
+		currentBookID = strings.TrimSpace(current.Novel.BookID)
+	}
+	currentAlbum := strings.TrimSpace(current.RelatedAlbumID)
+
+	var titleKeys []string
+	addKey := func(t string) {
+		if k := adaptNormTitleKey(t); k != "" {
+			exists := false
+			for _, x := range titleKeys {
+				if x == k {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				titleKeys = append(titleKeys, k)
+			}
+		}
+	}
+	if current.Novel != nil {
+		addKey(current.Novel.ShortTitle)
+		addKey(current.Novel.Title)
+	}
+	addKey(current.Title)
+
+	// 搜索词：原著短标题 → 小说名 → 剧名核心词，去重。
+	var queries []string
+	seenQ := map[string]bool{}
+	addQuery := func(q string) {
+		q = strings.TrimSpace(q)
+		if q == "" || seenQ[q] {
+			return
+		}
+		seenQ[q] = true
+		queries = append(queries, q)
+	}
+	if current.Novel != nil {
+		addQuery(current.Novel.Title)
+		addQuery(current.Novel.ShortTitle)
+		for _, w := range adaptCoreWords(current.Novel.ShortTitle) {
+			addQuery(w)
+		}
+	}
+	addQuery(current.Title)
+	for _, w := range adaptCoreWords(current.Title) {
+		addQuery(w)
+	}
+
+	// 串行搜索（匿名设备并发易被限流）；小说名最准优先，剧名核心词兜底。
+	// 每个关键词再翻一页兜底，避免同原著变体排在第一页之外。
+	var searchHits []model.SeriesSummary
+	seenHit := map[string]bool{}
+	for _, q := range queries {
+		cursor := ""
+		for page := 0; page < 2; page++ {
+			p, err := client.Search(ctx, q, sdk.SearchOptions{PageSize: 30, Cursor: cursor})
+			if err != nil || p == nil {
+				break
+			}
+			for _, it := range p.Items {
+				if !seenHit[it.ID] {
+					seenHit[it.ID] = true
+					searchHits = append(searchHits, it)
+				}
+			}
+			if !p.HasMore || p.Cursor == "" {
+				break
+			}
+			cursor = p.Cursor
+		}
+	}
+
+	// 去重候选，排除当前剧。
+	seen := map[string]bool{}
+	cands := make([]model.SeriesSummary, 0, len(searchHits))
+	officialSet := map[string]bool{}
+	addID := func(id string, base model.SeriesSummary) {
+		if id == "" || id == seriesID || seen[id] {
+			return
+		}
+		seen[id] = true
+		cands = append(cands, base)
+	}
+	// SameIP：上游 plan 系列剧行直接标注的同一原著改编作品，优先级最高。
+	// 上游已认定同原著，回填后不再按标题/bookID 二次过滤（对齐 MyDouyin official 口径）；
+	// 其中可能含当前剧与本系列季，后续回填后按专辑/下架/小说卡规则过滤。
+	if sameIP, err := client.SameIP(ctx, seriesID); err == nil {
+		for _, id := range sameIP {
+			addID(id, model.SeriesSummary{ID: id})
+			officialSet[id] = true
+		}
+	}
+	// 搜索命中全量收集，回填后再由 bookID/标题/专辑/下架规则过滤；
+	// 同 bookID 为强信号，bookID 不同且标题不命中的他剧会在过滤环节被挡。
+	// 最终展示条数由 maxAdaptationResults 兜底。
+	for _, it := range searchHits {
+		addID(it.ID, it)
+	}
+
+	byID := map[string]model.Series{}
+	hydrate := func(idList []string) {
+		if len(idList) == 0 {
+			return
+		}
+		if details, err := client.GetSeriesBatch(ctx, idList); err == nil {
+			for _, d := range details {
+				if d.Series != nil && d.Series.ID != "" {
+					byID[d.Series.ID] = *d.Series
+				}
+			}
+		}
+	}
+	firstIDs := make([]string, 0, len(cands))
+	for _, c := range cands {
+		firstIDs = append(firstIDs, c.ID)
+	}
+	hydrate(firstIDs)
+
+	// 同原著判定：上游 SameIP 标注的候选直接信任；其余 bookID 相同优先，退回标题归一化命中。
+	match := func(det model.Series) bool {
+		if officialSet[det.ID] {
+			return true
+		}
+		candBook := strings.TrimSpace(det.RelatedNovelBookID)
+		if det.Novel != nil && candBook == "" {
+			candBook = strings.TrimSpace(det.Novel.BookID)
+		}
+		if currentBookID != "" && candBook != "" && candBook == currentBookID {
+			return true
+		}
+		return len(titleKeys) > 0 && adaptSameWorkMatch(det.Title, titleKeys)
+	}
+
+	// 第二轮：已命中候选所属的其他专辑，展开同专辑各季，补全跨专辑多季变体。
+	albumSeen := map[string]bool{}
+	for _, c := range cands {
+		det, ok := byID[c.ID]
+		if !ok {
+			continue
+		}
+		album := strings.TrimSpace(det.RelatedAlbumID)
+		if album == "" || album == currentAlbum || albumSeen[album] {
+			continue
+		}
+		if !match(det) {
+			continue
+		}
+		albumSeen[album] = true
+		if albumDetail, err := client.Seasons(ctx, c.ID); err == nil && albumDetail != nil {
+			for _, sn := range albumDetail.Seasons {
+				if sn.SeriesID == "" || seen[sn.SeriesID] {
+					continue
+				}
+				seen[sn.SeriesID] = true
+				cands = append(cands, model.SeriesSummary{
+					ID:           sn.SeriesID,
+					Title:        sn.Title,
+					CoverURL:     sn.CoverURL,
+					EpisodeCount: sn.EpisodeCount,
+				})
+			}
+		}
+	}
+	secondIDs := make([]string, 0, len(cands))
+	for _, c := range cands {
+		if _, ok := byID[c.ID]; !ok {
+			secondIDs = append(secondIDs, c.ID)
+		}
+	}
+	hydrate(secondIDs)
+
+	added := map[string]bool{}
+	for _, it := range cands {
+		if len(out.Items) >= maxAdaptationResults {
+			break
+		}
+		if added[it.ID] {
+			continue
+		}
+		det, ok := byID[it.ID]
+		if !ok || strings.TrimSpace(det.Title) == "" {
+			continue
+		}
+		// 回填后 ID 仍等于原著 bookID 的是上游小说卡混入搜索结果，不是剧集，排除避免死链。
+		if strings.TrimSpace(det.ID) == "" || (currentBookID != "" && strings.TrimSpace(det.ID) == currentBookID) {
+			continue
+		}
+		// 本系列多季归「全系列季」栏目，这里排除。
+		if currentAlbum != "" && strings.TrimSpace(det.RelatedAlbumID) == currentAlbum {
+			continue
+		}
+
+		if !match(det) {
+			continue
+		}
+
+		dto := adaptationDTO{ID: it.ID, Title: it.Title, CoverURL: it.CoverURL, EpisodeCount: it.EpisodeCount}
+		if det.Title != "" {
+			dto.Title = det.Title
+		}
+		if det.CoverURL != "" {
+			dto.CoverURL = det.CoverURL
+		}
+		if det.EpisodeCount > 0 {
+			dto.EpisodeCount = det.EpisodeCount
+		}
+		dto.Score = scoreFromSeries(det)
+		dto.Format = formatLabel(det)
+		dto.CreatedAt = det.CreatedAt
+		// 上游未下发季序号（零值）记 -1，solo 多属此情况；固定下发不省略。
+		dto.SeasonIndex = det.SeasonIndex
+		if dto.SeasonIndex <= 0 {
+			dto.SeasonIndex = -1
+		}
+		// 归组键：同一专辑各季用 album:<专辑id>；无专辑的单部各自成 solo，用 item:<条目id>，
+		// 每条都带组键，前端不再靠空串回落自身 id。
+		if album := strings.TrimSpace(det.RelatedAlbumID); album != "" {
+			dto.GroupKey = "album:" + album
+		} else {
+			dto.GroupKey = "item:" + dto.ID
+		}
+		added[it.ID] = true
+		out.Items = append(out.Items, dto)
+	}
+
+	// 排序：漫剧在前、真人短剧在后；同类型内复合组（多季）整体在前、solo 单部垫底。
+	// 复合组之间按组级代表发布时间（组内季序最大那条）最新在前；solo 之间按自身发布时间最新在前。
+	// 同组内按季序降序；时间平手/都缺失保持组键字典序，再平手稳定原序（SliceStable）。
+	groupCount := map[string]int{}
+	for _, it := range out.Items {
+		groupCount[it.GroupKey]++
+	}
+	// 组级代表时间：组内季序最大那条的发布时间，与折叠态标题行口径一致。
+	groupRepTime := map[string]time.Time{}
+	groupRepIdx := map[string]int{}
+	for _, it := range out.Items {
+		if cur, ok := groupRepIdx[it.GroupKey]; !ok || it.SeasonIndex > cur {
+			groupRepTime[it.GroupKey] = it.CreatedAt
+			groupRepIdx[it.GroupKey] = it.SeasonIndex
+		}
+	}
+	sort.SliceStable(out.Items, func(i, j int) bool {
+		a, b := out.Items[i], out.Items[j]
+		comicA, comicB := isMotionComic(byID[a.ID]), isMotionComic(byID[b.ID])
+		if comicA != comicB {
+			return comicA
+		}
+		ka, kb := a.GroupKey, b.GroupKey
+		multiA, multiB := groupCount[ka] > 1, groupCount[kb] > 1
+		if multiA != multiB {
+			return multiA
+		}
+		if ka != kb {
+			ta, tb := groupRepTime[ka], groupRepTime[kb]
+			switch {
+			case ta.IsZero() && tb.IsZero():
+				return ka < kb
+			case ta.IsZero():
+				return false
+			case tb.IsZero():
+				return true
+			case !ta.Equal(tb):
+				return ta.After(tb)
+			}
+			return ka < kb
+		}
+		sa, sb := a.SeasonIndex, b.SeasonIndex
+		if sa != sb {
+			return sa > sb
+		}
+		return false
+	})
+
+	// 每条保留自身的发布时间；折叠态组标题行的组级时间由前端取置顶最新季（items[0]）自身时间。
+
+	covers := make([]model.SeriesSummary, len(out.Items))
+	for i, a := range out.Items {
+		covers[i] = model.SeriesSummary{ID: a.ID, Title: a.Title, CoverURL: a.CoverURL}
+	}
+	s.prefetchSummaryCovers(covers)
+	return out, nil
+}
+
+func (s *Server) handleAdaptations(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+	defer cancel()
+	id := r.PathValue("id")
+	val, err := s.cache.GetOrLoad(ctx, "adaptations:"+id, 10*time.Minute, false, func(ctx context.Context) (any, error) {
+		return s.resolveAdaptations(ctx, id)
+	})
+	if err != nil {
+		writeSDKError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, val)
+}
+
 // scoreFromSeries 优先取详情评分行（如「9.2分」）；无评分行时按热度分格式化兜底，
 // 口径对齐 MyDouyin：评分行空且 Heat>0 才用热度，Heat<=0 留空。
 func scoreFromSeries(s model.Series) string {
@@ -840,6 +1320,15 @@ func scoreFromSeries(s model.Series) string {
 		}
 	}
 	return formatHeat(s.Heat)
+}
+
+// formatLabel 给出卡片右上角的作品格式标签（对齐 MyDouyin AdaptationFormatLabel）：
+// 漫剧（动态漫）标「漫剧」，其余标「真人短剧」。
+func formatLabel(s model.Series) string {
+	if isMotionComic(s) {
+		return "漫剧"
+	}
+	return "真人短剧"
 }
 
 // formatHeat 热度文案：>=10000 折万保留一位小数，否则原样；<=0 返回空串。

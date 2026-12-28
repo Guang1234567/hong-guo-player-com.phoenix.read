@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"io"
 	"sync"
 	"time"
 )
@@ -56,6 +58,33 @@ func (m *Manager) session(ctx context.Context, src Source) (*cencPlan, error) {
 	}
 	m.sessions.Store(key, p)
 	return p, nil
+}
+
+// dlWriteChunk 下载落盘单次喂给计划的字节段大小：限制单段回源与内存占用，
+// 避免缓存为空时 nextHoleEnd 直接返到文件尾、一次性拉整集密文。
+const dlWriteChunk = 2 << 20
+
+// DownloadOriginalShell 按上游原壳把整集明文流式写入 w：头部补丁 + span 就地解密，
+// clear 段与盒间隙原样透传，不重排样本、不重建 moov。返回上游原长（写出字节数）。
+// 供后端下载落盘复用在线原壳计划；w 的打开/关闭/提交由调用方负责。
+func (m *Manager) DownloadOriginalShell(ctx context.Context, src Source, w io.Writer) (int64, error) {
+	p, err := m.session(ctx, src)
+	if err != nil {
+		return 0, err
+	}
+	total := p.totalBytes()
+	if total == 0 {
+		return 0, errors.New("empty media")
+	}
+	// 按固定段循环喂给计划：段内回源 ≤ dlWriteChunk，密文边解边写，不在内存囤整集。
+	for pos := int64(0); pos < int64(total); {
+		hi := min(pos+dlWriteChunk-1, int64(total-1))
+		if err := p.serveRange(ctx, m, uint64(pos), uint64(hi), w, nil); err != nil {
+			return 0, err
+		}
+		pos = hi + 1
+	}
+	return int64(total), nil
 }
 
 // PruneSessions 淘汰空闲超过 TTL 的原样代理计划。

@@ -7,6 +7,14 @@ export interface SeriesSummary {
   author?: string
   category?: string
   score?: string
+  /** 作品格式标签：漫剧 / 真人短剧。 */
+  format?: string
+  /** 同原著归组键：复合组 `album:<专辑id>`，单部 solo `item:<条目id>`；每条都带组键。 */
+  group_key: string
+  /** 合集内季序号（从 1 起），仅「同原著不同版」栏目返回；缺失记 -1。 */
+  season_index?: number
+  /** 发布时间（RFC3339 字符串）；各季保留自身时间，折叠态组级时间由前端取置顶最新季。 */
+  created_at?: string
 }
 
 export interface InfoRow {
@@ -71,6 +79,9 @@ export interface Season {
   cover_url?: string
   episode_count?: number
   status?: number
+  score?: string
+  format?: string
+  created_at?: string
 }
 
 export interface Album {
@@ -427,6 +438,9 @@ export const api = {
   recommend: (id: string) =>
     request<Recommend>(`/api/series/${encodeURIComponent(id)}/recommend`),
 
+  adaptations: (id: string) =>
+    request<{ items: SeriesSummary[] }>(`/api/series/${encodeURIComponent(id)}/adaptations`),
+
   danmaku: (seriesId: string, episodeId: string) =>
     request<DanmakuResponse>(
       `/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/danmaku?all=1`,
@@ -512,6 +526,18 @@ export function formatAgo(iso?: string): string {
   const md = `${d.getMonth() + 1}月${d.getDate()}日`
   if (d.getFullYear() === new Date().getFullYear()) return md
   return `${d.getFullYear()}-${md}`
+}
+
+/** 剧集发布日期：同年 M月D日，跨年 YYYY-MM-DD；零时间/非法返回空。 */
+export function formatDateLabel(iso?: string): string {
+  if (!iso || iso.startsWith('0001-')) return ''
+  const t = new Date(iso)
+  if (Number.isNaN(t.getTime())) return ''
+  const md = `${t.getMonth() + 1}月${t.getDate()}日`
+  if (t.getFullYear() === new Date().getFullYear()) return md
+  const mm = String(t.getMonth() + 1).padStart(2, '0')
+  const dd = String(t.getDate()).padStart(2, '0')
+  return `${t.getFullYear()}-${mm}-${dd}`
 }
 
 export function formatBytes(bytes: number): string {

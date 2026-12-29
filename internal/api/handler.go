@@ -963,37 +963,6 @@ func adaptSameWorkMatch(cand string, keys []string) bool {
 	return false
 }
 
-// adaptCoreWords 从标题提取可用于补充搜索的短核心词：按标点切段，再加前缀片段，
-// 去重去空。完整剧名/小说名召回有限时，短词能捞回标题改写幅度较大的同原著变体。
-func adaptCoreWords(title string) []string {
-	base := adaptCoreTitle(title)
-	if base == "" {
-		return nil
-	}
-	var out []string
-	seen := map[string]bool{}
-	add := func(w string) {
-		w = strings.TrimSpace(w)
-		if r := []rune(w); len(r) >= 2 && !seen[w] {
-			seen[w] = true
-			out = append(out, w)
-		}
-	}
-	for _, seg := range strings.FieldsFunc(base, func(r rune) bool {
-		switch r {
-		case '，', ',', '：', ':', '、', '·', ' ', '-', '—', '！', '？':
-			return true
-		}
-		return false
-	}) {
-		add(seg)
-	}
-	if r := []rune(base); len(r) >= 4 {
-		add(string(r[:4]))
-	}
-	return out
-}
-
 // adaptationsDTO 是「同原著不同版」栏目返回体。
 type adaptationsDTO struct {
 	Items []adaptationDTO `json:"items"`
@@ -1037,7 +1006,7 @@ func (s *Server) resolveAdaptations(ctx context.Context, seriesID string) (*adap
 	}
 	addKey(current.Title)
 
-	// 搜索词：原著短标题 → 小说名 → 剧名核心词，去重。
+	// 搜索词：只搜当前剧名，不再用小说名/短标题/核心词扩召回（减少串行搜索次数）。
 	var queries []string
 	seenQ := map[string]bool{}
 	addQuery := func(q string) {
@@ -1048,26 +1017,20 @@ func (s *Server) resolveAdaptations(ctx context.Context, seriesID string) (*adap
 		seenQ[q] = true
 		queries = append(queries, q)
 	}
-	if current.Novel != nil {
-		addQuery(current.Novel.Title)
-		addQuery(current.Novel.ShortTitle)
-		for _, w := range adaptCoreWords(current.Novel.ShortTitle) {
-			addQuery(w)
-		}
-	}
 	addQuery(current.Title)
-	for _, w := range adaptCoreWords(current.Title) {
-		addQuery(w)
-	}
 
-	// 串行搜索（匿名设备并发易被限流）；小说名最准优先，剧名核心词兜底。
-	// 每个关键词再翻一页兜底，避免同原著变体排在第一页之外。
+	// 只按当前剧类型一路搜索（综合 tab 对同类型变体召回弱，同类型筛选才捞得全）；
+	// 单关键词翻一页兜底。
+	searchFilters := []string{sdk.SearchFilterShortPlay}
+	if isMotionComic(*current) {
+		searchFilters = []string{sdk.SearchFilterComic}
+	}
 	var searchHits []model.SeriesSummary
 	seenHit := map[string]bool{}
 	for _, q := range queries {
 		cursor := ""
 		for page := 0; page < 2; page++ {
-			p, err := client.Search(ctx, q, sdk.SearchOptions{PageSize: 30, Cursor: cursor})
+			p, err := client.Search(ctx, q, sdk.SearchOptions{PageSize: 30, Cursor: cursor, Filters: searchFilters})
 			if err != nil || p == nil {
 				break
 			}
@@ -1145,36 +1108,7 @@ func (s *Server) resolveAdaptations(ctx context.Context, seriesID string) (*adap
 		return len(titleKeys) > 0 && adaptSameWorkMatch(det.Title, titleKeys)
 	}
 
-	// 第二轮：已命中候选所属的其他专辑，展开同专辑各季，补全跨专辑多季变体。
-	albumSeen := map[string]bool{}
-	for _, c := range cands {
-		det, ok := byID[c.ID]
-		if !ok {
-			continue
-		}
-		album := strings.TrimSpace(det.RelatedAlbumID)
-		if album == "" || album == currentAlbum || albumSeen[album] {
-			continue
-		}
-		if !match(det) {
-			continue
-		}
-		albumSeen[album] = true
-		if albumDetail, err := client.Seasons(ctx, c.ID); err == nil && albumDetail != nil {
-			for _, sn := range albumDetail.Seasons {
-				if sn.SeriesID == "" || seen[sn.SeriesID] {
-					continue
-				}
-				seen[sn.SeriesID] = true
-				cands = append(cands, model.SeriesSummary{
-					ID:           sn.SeriesID,
-					Title:        sn.Title,
-					CoverURL:     sn.CoverURL,
-					EpisodeCount: sn.EpisodeCount,
-				})
-			}
-		}
-	}
+	// 第一轮回填缺失的 ID 再补一轮回填。
 	secondIDs := make([]string, 0, len(cands))
 	for _, c := range cands {
 		if _, ok := byID[c.ID]; !ok {

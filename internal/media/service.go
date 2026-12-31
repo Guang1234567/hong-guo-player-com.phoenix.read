@@ -481,8 +481,11 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID, se
 	if s.logger != nil {
 		s.logger.Printf("resolve ep=%s upstream ResolvePlayback took %dms err=%v", episodeID, time.Since(tUp).Milliseconds(), err)
 	}
+	// SDK 严口径可能把仅带 gear_des_key/check_info 的明文 PUGC MP4 误判为
+	// Protected，先按显式加密标记纠偏，再决定是否派生内容密钥。
+	relaxClearStreams(pb)
 	var keyHex string
-	if errors.Is(err, sdk.ErrDRMProtected) && pb != nil {
+	if pb != nil && pb.Protected {
 		tKey := time.Now()
 		key, kerr := sdk.ContentKey(pb)
 		if s.logger != nil {
@@ -493,8 +496,7 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID, se
 		}
 		keyHex = key.Hex
 		err = nil
-	}
-	if err != nil {
+	} else if pb == nil || !errors.Is(err, sdk.ErrDRMProtected) {
 		return nil, err
 	}
 

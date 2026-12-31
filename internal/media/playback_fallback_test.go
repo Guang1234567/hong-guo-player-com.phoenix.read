@@ -279,3 +279,57 @@ func TestFallbackCodecCandidatesOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestRelaxClearStreams(t *testing.T) {
+	t.Run("misjudged clear PUGC is downgraded", func(t *testing.T) {
+		pb := &model.Playback{
+			Protected:   true, // SDK 严口径误判
+			KeyMaterial: "",
+			Streams: []model.Stream{
+				{URL: "https://cdn.example/a.mp4", Protected: true, Encryption: ""},
+			},
+		}
+		relaxClearStreams(pb)
+		if pb.Protected || pb.KeyMaterial != "" {
+			t.Fatalf("plaintext must be relaxed: protected=%v key=%q", pb.Protected, pb.KeyMaterial)
+		}
+		if pb.Streams[0].Protected || pb.Streams[0].Encryption != "" {
+			t.Fatalf("stream must be relaxed: protected=%v enc=%q", pb.Streams[0].Protected, pb.Streams[0].Encryption)
+		}
+		if pb.Streams[0].URL == "" {
+			t.Fatal("plaintext stream URL must be preserved")
+		}
+	})
+
+	t.Run("real encrypted with key material kept", func(t *testing.T) {
+		pb := &model.Playback{
+			Protected:   true,
+			KeyMaterial: "wrapped",
+			Streams: []model.Stream{
+				{URL: "https://cdn.example/a.mp4", Protected: true, Encryption: "cenc-aes-ctr"},
+			},
+		}
+		relaxClearStreams(pb)
+		if !pb.Protected || pb.KeyMaterial != "wrapped" {
+			t.Fatal("real protected playback must not be relaxed")
+		}
+	})
+
+	t.Run("real encrypted with method kept", func(t *testing.T) {
+		pb := &model.Playback{
+			Protected:   true,
+			KeyMaterial: "",
+			Streams: []model.Stream{
+				{URL: "https://cdn.example/a.mp4", Protected: true, Encryption: "cenc-aes-ctr"},
+			},
+		}
+		relaxClearStreams(pb)
+		if !pb.Protected || pb.Streams[0].Encryption == "" {
+			t.Fatal("stream carrying encryption method must not be relaxed")
+		}
+	})
+
+	t.Run("nil safe", func(t *testing.T) {
+		relaxClearStreams(nil)
+	})
+}

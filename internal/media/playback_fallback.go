@@ -629,3 +629,30 @@ func hasDecodableStream(pb *model.Playback) bool {
 	}
 	return false
 }
+
+// relaxClearStreams 纠偏 SDK 严口径的误判：SDK 内部 ParsePlayback 会把仅带
+// gear_des_key / check_info 的明文 PUGC MP4 也标成 Protected。我方在 media 层按
+// 显式加密标记复核——没有 encryption_method 也没有 spade_a 密钥材料时，整条模型
+// 按明文处理，不派生 ContentKey。判据与 MyDouyin 业务层 protection() 对齐。
+func relaxClearStreams(pb *model.Playback) {
+	if pb == nil {
+		return
+	}
+	hasKey := strings.TrimSpace(pb.KeyMaterial) != ""
+	hasMethod := false
+	for i := range pb.Streams {
+		if strings.TrimSpace(pb.Streams[i].Encryption) != "" {
+			hasMethod = true
+			break
+		}
+	}
+	if hasKey || hasMethod {
+		return
+	}
+	pb.Protected = false
+	pb.KeyMaterial = ""
+	for i := range pb.Streams {
+		pb.Streams[i].Protected = false
+		pb.Streams[i].Encryption = ""
+	}
+}

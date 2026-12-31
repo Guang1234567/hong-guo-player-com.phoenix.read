@@ -53,7 +53,6 @@ const episodes = ref<Episode[]>([])
 const seasons = ref<Album | null>(null)
 const recommends = ref<SeriesSummary[]>([])
 const adaptations = ref<SeriesSummary[]>([])
-const adaptationsLoading = ref(false)
 const collapsedAdapt = ref<Record<string, boolean>>({})
 
 interface AdaptGroup {
@@ -518,7 +517,8 @@ async function loadSeries(id: string) {
       await selectEpisode(target, false)
     }
 
-    api
+    // G2a: seasons 先发起，作为 G3 闸门；失败不阻塞后续。
+    const seasonsP = api
       .seasons(id)
       .then((res) => {
         if (seriesId.value === id && (res.seasons?.length || 0) > 1) {
@@ -527,6 +527,9 @@ async function loadSeries(id: string) {
       })
       .catch(() => {})
 
+    await Promise.allSettled([seasonsP])
+
+    // G3: recommend / adaptations 重聚合，等 G2a 完成后再并发发起。
     api
       .recommend(id)
       .then((res) => {
@@ -536,7 +539,6 @@ async function loadSeries(id: string) {
       })
       .catch(() => {})
 
-    adaptationsLoading.value = true
     api
       .adaptations(id)
       .then((res) => {
@@ -545,9 +547,6 @@ async function loadSeries(id: string) {
         }
       })
       .catch(() => {})
-      .finally(() => {
-        if (seriesId.value === id) adaptationsLoading.value = false
-      })
   } catch (e: any) {
     detailError.value = e?.message || '短剧详情加载失败'
   } finally {
@@ -594,19 +593,13 @@ async function selectEpisode(ep: Episode, refresh = false) {
     })
   }
 
-  // 弹幕：仅在屏幕弹幕开启、或面板正停在弹幕 tab 时后台预取；关闭态留到切进弹幕 tab 再补拉。
   currentSec.value = 0
-  if (danmakuEnabled.value || activePanel.value === 'danmaku') {
-    loadDanmaku(ep)
+  // 弹幕：play 就绪后再拉（浮动字幕尽早出来）；开关开或面板停在弹幕 tab 才取，关闭态留到切 tab 补拉。
+  const maybeLoadDanmaku = () => {
+    if (danmakuEnabled.value || activePanel.value === 'danmaku') loadDanmaku(ep)
   }
 
-  const sid = seriesId.value
-  api.episodeComments(sid, ep.id, '')
-    .then((res) => {
-      if (currentEpisode.value?.id === ep.id) episodeTotal.value = res.total || 0
-    })
-    .catch(() => {})
-
+  // 评论：进集不拉评论数，列表与总数都懒加载到切进评论 tab 时由 loadComments 回填。
   if (activePanel.value === 'comments' && commentSub.value === 'episode') {
     loadComments(true)
   }
@@ -617,6 +610,7 @@ async function selectEpisode(ep: Episode, refresh = false) {
     playback.value = preloaded
     const chosen = pickMatchingStream(preloaded)
     selectedToken.value = chosen?.token || preloaded.default_token || preloaded.streams[0]?.token || ''
+    maybeLoadDanmaku()
     return
   }
 
@@ -630,6 +624,7 @@ async function selectEpisode(ep: Episode, refresh = false) {
     playback.value = info
     const chosen = pickMatchingStream(info)
     selectedToken.value = chosen?.token || info.default_token || info.streams[0]?.token || ''
+    maybeLoadDanmaku()
   } catch (e: any) {
     if (currentEpisode.value?.id !== ep.id) return
     playError.value = e?.message || '播放地址解析失败'
@@ -1124,24 +1119,13 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <div v-if="adaptationsLoading || adaptations.length" class="seasons-bar">
+            <div v-if="adaptations.length" class="seasons-bar">
               <div class="seasons-head">
                 <span class="seasons-title">同原著不同版</span>
-                <span v-if="!adaptationsLoading" class="seasons-count">共 {{ adaptations.length }} 部</span>
+                <span class="seasons-count">共 {{ adaptations.length }} 部</span>
               </div>
 
-              <div v-if="adaptationsLoading" class="adapt-skeleton">
-                <div class="sk-card" v-for="n in 2" :key="n">
-                  <span class="sk-cover"></span>
-                  <span class="sk-lines"><span class="sk-line w70"></span><span class="sk-line w40"></span></span>
-                </div>
-                <div class="sk-mask">
-                  <span class="list-spinner"></span>
-                  <span class="sk-text">加载中…</span>
-                </div>
-              </div>
-
-              <div v-else class="adapt-sections">
+              <div class="adapt-sections">
                 <div v-for="sec in adaptSections" :key="sec.format" class="adapt-type">
                   <div class="type-header">
                     <span class="marker-col"><span class="type-dot" :class="sec.color"></span></span>
@@ -1974,68 +1958,6 @@ onBeforeUnmount(() => {
 }
 .group-mark.comic { background: var(--comic); }
 .group-mark.live  { background: var(--success); }
-
-/* 加载态骨架：两列长条 + 居中 loading */
-.adapt-skeleton {
-  position: relative;
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px 12px;
-}
-.adapt-skeleton .sk-card {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  padding: 12px 14px;
-  border-radius: 12px;
-  border: 1px solid var(--border);
-  background: var(--bg-surface);
-}
-.adapt-skeleton .sk-cover {
-  width: 56px;
-  height: 76px;
-  border-radius: 8px;
-  flex: none;
-  background: linear-gradient(90deg, var(--bg-elevated) 25%, var(--bg-surface) 50%, var(--bg-elevated) 75%);
-  background-size: 200% 100%;
-  animation: shimmer 1.4s infinite;
-}
-.adapt-skeleton .sk-lines {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 0;
-}
-.adapt-skeleton .sk-line {
-  height: 14px;
-  border-radius: 4px;
-  background: linear-gradient(90deg, var(--bg-elevated) 25%, var(--bg-surface) 50%, var(--bg-elevated) 75%);
-  background-size: 200% 100%;
-  animation: shimmer 1.4s infinite;
-}
-.adapt-skeleton .sk-line.w70 {
-  width: 70%;
-}
-.adapt-skeleton .sk-line.w40 {
-  width: 40%;
-  height: 11px;
-}
-.adapt-skeleton .sk-mask {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  background: rgba(12, 13, 16, 0.55);
-  border-radius: 12px;
-}
-.adapt-skeleton .sk-text {
-  font-size: 12px;
-  color: var(--text-secondary);
-}
 
 .episodes-panel {
   background: var(--bg-elevated);

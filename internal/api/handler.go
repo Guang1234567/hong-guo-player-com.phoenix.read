@@ -173,9 +173,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/download/{token}", s.handleDownload)
 	// vff ffmpeg 库路线：库内解密 + 库内 remux 成 fMP4 流，与 vmp4 并行可切换。
 	mux.HandleFunc("GET /api/vff/play/{token}", s.handleVFFPlay)
-	// vffgo 纯 Go 直喂：独立随机端口子 mux，控制面会话建立/释放，走 HTTP endpoint。
-	mux.HandleFunc("GET /api/vffgo/open_session/{token}", s.handleVffgoOpenSession)
-	mux.HandleFunc("POST /api/vffgo/close_session/{token}", s.handleVffgoCloseSession)
+	// vffgo 纯 Go 直喂：无状态主 mux 入口，按需回源解密，原生 <video>.src 直喂。
+	mux.HandleFunc("GET /api/vffgo/play/{token}", s.handleVffgoPlay)
 	// vffmse 路线：后端 libavformat demux，按需 seek 读出 fMP4 分片，前端 MSE
 	// appendBuffer；与 vmp4/vff 同级并行。两入口：init 段、play（seek_tick 刻度 / seek_pts 秒）。
 	mux.HandleFunc("GET /api/vffmse/{token}/init", s.handleVffMseInit)
@@ -1495,27 +1494,8 @@ func (s *Server) handleVFFPlay(w http.ResponseWriter, r *http.Request) {
 	s.media.ServeVFFPlay(w, r, r.PathValue("token"))
 }
 
-// handleVffgoOpenSession 建立 vffgo 会话：按 token 查主表 entry 快照，开独立随机端口子 mux，
-// 返回媒体绝对地址与会话 token。外壳与内核都在 media 子包，本 handler 只做转发。
-func (s *Server) handleVffgoOpenSession(w http.ResponseWriter, r *http.Request) {
-	token := r.PathValue("token")
-	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
-	defer cancel()
-	mediaURL, sessionToken, err := s.media.OpenVffGoSession(ctx, token)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "VFFGO_OPEN_FAILED", err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{
-		"token":     sessionToken,
-		"media_url": mediaURL,
-	})
-}
-
-// handleVffgoCloseSession 释放 vffgo 会话：关闭 listener 并摘除句柄；内核会话与缓存不清。
-func (s *Server) handleVffgoCloseSession(w http.ResponseWriter, r *http.Request) {
-	s.media.CloseVffGoSession(r.PathValue("token"))
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+func (s *Server) handleVffgoPlay(w http.ResponseWriter, r *http.Request) {
+	s.media.ServeVffGoPlay(w, r, r.PathValue("token"))
 }
 
 func (s *Server) handleVffMseInit(w http.ResponseWriter, r *http.Request) {

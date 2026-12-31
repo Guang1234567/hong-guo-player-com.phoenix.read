@@ -295,6 +295,8 @@ export interface StreamOption {
   vmp4_url?: string
   /** vff（ffmpeg 库）路线：库内解密 + 库内 remux 成 fMP4，原生 <video>.src 直喂；与 vmp4 并行可切换。 */
   vff_url?: string
+  /** vffgo 纯 Go 直喂路线：无状态主 mux 地址，后端按需回源解密，原生 <video>.src 直喂；与 vmp4/vff 并行可切换。 */
+  vffgo_url?: string
   /** vffmse 路线：后端 libavformat demux，按需按秒 seek 读出 fMP4 分片，前端 MSE appendBuffer；与 vmp4/vff 同级并行。 */
   vffmse_url?: string
 }
@@ -393,13 +395,6 @@ export const api = {
   resetDevice: () => request<{ ok: boolean; message: string }>('/api/device/reset', { method: 'POST' }),
   clearCache: () => request<{ ok: boolean }>('/api/cache/clear', { method: 'POST' }),
   resetRoute: (family: string) => request<{ ok: boolean }>(`/api/reset/${family}`, { method: 'POST' }),
-
-  // vffgo 会话控制面：建会话（开独立随机端口子 mux，返回媒体绝对地址与会话 token）/ 释放会话。
-  // 走 HTTP 而非 Wails binding，纯浏览器环境同样可用。
-  vffgoOpenSession: (token: string) =>
-    request<{ token: string; media_url: string }>(`/api/vffgo/open_session/${encodeURIComponent(token)}`),
-  vffgoCloseSession: (token: string) =>
-    request<{ ok: boolean }>(`/api/vffgo/close_session/${encodeURIComponent(token)}`, { method: 'POST' }),
 
   discover: (channel = '推荐', cursor = '', refresh = false) =>
     request<Page<SeriesSummary>>(`/api/discover${qs({ channel, cursor, refresh: refresh ? 1 : undefined })}`),

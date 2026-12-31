@@ -70,39 +70,24 @@ func (b vffgoBackend) Logf(format string, args ...any) {
 	b.svc.logger.Printf(format, args...)
 }
 
-// LookupSource 按 token 查主表 entry 并投影为 vffgo.Source，供子包控制面取快照与
-// 数据面过期兜底回表；未命中返回 false。
-func (b vffgoBackend) LookupSource(token string) (vffgo.Source, bool) {
-	e, ok := b.svc.lookupEntry(token)
-	if !ok {
-		return vffgo.Source{}, false
+// ServeVffGoPlay 无状态 HTTP 入口：每次请求现场按 token 查主表 entry 快照，做过期 / 私有编码 /
+// 独立音轨准入判定后，把 Source 交给 vffgo 内核做计划构建与字节 Range 分发。后端不持有
+// 每会话 listener 句柄，对齐 vmp4 分层。
+func (s *Service) ServeVffGoPlay(w http.ResponseWriter, r *http.Request, token string) {
+	entry, ok := s.lookupEntry(token)
+	if !ok || time.Now().After(entry.expiresAt) {
+		http.Error(w, "stream token expired or not found", http.StatusNotFound)
+		return
 	}
-	return toVffGoSource(e), true
-}
-
-// Admit vffgo 准入判定：过期 / 私有编码 / 独立音轨。口径对齐 vmp4 ServeVMP4Play。
-func (b vffgoBackend) Admit(src vffgo.Source) (bool, int, string) {
-	if !src.ExpiresAt.IsZero() && time.Now().After(src.ExpiresAt) {
-		return false, http.StatusNotFound, "stream token expired or not found"
+	if isUnsupportedCodec(entry.codec) {
+		http.Error(w, "该清晰度为私有编码(bytevc2)，暂不支持播放", http.StatusNotImplemented)
+		return
 	}
-	if isUnsupportedCodec(src.Codec) {
-		return false, http.StatusNotImplemented, "该清晰度为私有编码(bytevc2)，暂不支持播放"
+	if entry.audioURL != "" {
+		http.Error(w, "separate audio track unsupported in vffgo", http.StatusNotImplemented)
+		return
 	}
-	if src.AudioURL != "" {
-		return false, http.StatusNotImplemented, "separate audio track unsupported in vffgo"
-	}
-	return true, 0, ""
-}
-
-// OpenVffGoSession 建立一条 vffgo 外壳会话：按主表 entry 快照开独立随机端口子 mux，
-// 返回媒体绝对地址与会话 token。转发给子包 Manager；api 控制面经此门面调用。
-func (s *Service) OpenVffGoSession(ctx context.Context, token string) (mediaURL, sessionToken string, err error) {
-	return s.vffgoCore.OpenSession(ctx, token)
-}
-
-// CloseVffGoSession 释放 vffgo 外壳会话：关闭 listener 并摘除句柄；内核会话与缓存不清。
-func (s *Service) CloseVffGoSession(token string) {
-	s.vffgoCore.CloseSession(token)
+	s.vffgoCore.ServeSource(w, r, toVffGoSource(entry))
 }
 
 // DownloadVffGoOriginalShell 复用 vffgo 原壳计划把整集明文流式写入 w，返回上游原长。

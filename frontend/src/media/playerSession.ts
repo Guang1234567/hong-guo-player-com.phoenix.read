@@ -222,7 +222,9 @@ export function createBaseContext(video: HTMLVideoElement, stream: StreamOption)
         video.addEventListener(ev, bound)
       }
       const onErr = () => {
-        const e = video.error ? new Error(`video error code ${video.error.code}`) : new Error('video error')
+        const code = video.error?.code
+        const e = video.error ? new Error(`video error code ${code}`) : new Error('video error')
+        ;(e as Error & { code?: number }).code = code
         base.emitStatus('error', e)
         emitter.emit('fatal', e)
       }

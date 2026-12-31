@@ -233,7 +233,7 @@ Hong-Guo          Player        Phoenix
 | --- | --- |
 | `vmp4` | `GET /api/vmp4/play/{token}` |
 | `download` | `GET /api/download/{token}`（整集原壳写盘落盘） |
-| `vffgo` | 控制面 `GET /api/vffgo/open_session/{token}`、`POST /api/vffgo/close_session/{token}`；数据面独立随机端口 `http://127.0.0.1:<port>/<token>`，不挂主 mux |
+| `vffgo` | `GET /api/vffgo/play/{token}`（无状态主 mux，按需回源解密，原生 `<video>.src` 直喂） |
 | `vff` | `GET /api/vff/play/{token}` |
 | `vffmse`（单 SB · offset） | `GET /api/vffmse/{token}/init`、`/play` |
 | `vffmse-dual`（双 SB · offset） | `GET /api/vffmse/{token}/dual_init`、`/dual_play` |

@@ -38,6 +38,7 @@ type Decryptor interface {
 }
 
 // Backend vffgo 子包回落到上层服务的能力端口。上层 media.Service 实现本接口并注入 Manager。
+// 准入判定（过期 / 私有编码 / 独立音轨）留在上层 adapter，子包只做计划构建与字节 Range 分发。
 type Backend interface {
 	// FetchSource 回源上游取 [start,end] 字节（密文或明文），backupURL 依次重试；
 	// 返回数据、Content-Range 对齐后的实际起始偏移，以及上游总字节数 total（不可解析为 0）。
@@ -46,11 +47,6 @@ type Backend interface {
 	Decryptor(keyHex string) (Decryptor, error)
 	// ParsedMoov 按需回源并解析样本表（结果缓存由上层负责），不下载整集、不落盘。
 	ParsedMoov(ctx context.Context, src Source) (*mp4box.ParsedMp4, error)
-	// LookupSource 按主表 token 取 entry 快照投影；未命中 ok=false。供控制面 OpenSession
-	// 取快照与数据面过期兜底回表使用。
-	LookupSource(token string) (Source, bool)
-	// Admit 准入判定（过期 / 私有编码 / 独立音轨）；ok=false 时返回 HTTP 状态码与文案。
-	Admit(src Source) (ok bool, status int, message string)
 	// Logf 日志打点，对齐上层 logger.Printf。
 	Logf(format string, args ...any)
 }

@@ -38,7 +38,7 @@ function resolveMode(stream: StreamOption): PlayerMode | null {
     return canAttemptVffMse(stream) ? m : null
   }
 
-  // vffgo：HTTP 控制面建会话的独立随机端口直喂通路，钥匙取 stream.token（不读 vffgo_url）。
+  // vffgo：纯 Go 无状态主 mux 直喂通路，媒体地址取 stream.vffgo_url。
   // 流不具备 vffgo 条件时，回退 remux 直喂路线，不锁死报错。
   if (prefsStore.playbackMode === 'vffgo') {
     if (canAttemptVffgo(stream)) return 'vffgo'

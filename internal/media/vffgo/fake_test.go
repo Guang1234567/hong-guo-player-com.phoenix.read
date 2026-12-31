@@ -11,8 +11,6 @@ type fakeBackend struct {
 	fetch  func(ctx context.Context, src Source, start, end int64) ([]byte, int64, int64, error)
 	dec    Decryptor
 	parsed func(ctx context.Context, src Source) (*mp4box.ParsedMp4, error)
-	lookup func(token string) (Source, bool)
-	admit  func(src Source) (bool, int, string)
 	logf   func(format string, args ...any)
 }
 
@@ -30,20 +28,6 @@ func (f *fakeBackend) ParsedMoov(ctx context.Context, src Source) (*mp4box.Parse
 		return f.parsed(ctx, src)
 	}
 	return nil, nil
-}
-
-func (f *fakeBackend) LookupSource(token string) (Source, bool) {
-	if f.lookup != nil {
-		return f.lookup(token)
-	}
-	return Source{}, false
-}
-
-func (f *fakeBackend) Admit(src Source) (bool, int, string) {
-	if f.admit != nil {
-		return f.admit(src)
-	}
-	return true, 0, ""
 }
 
 func (f *fakeBackend) Logf(format string, args ...any) {

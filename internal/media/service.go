@@ -63,6 +63,9 @@ type StreamOption struct {
 	// VFFURL 是 ffmpeg 库路线（vff）代理地址：库内解密 + 库内 remux 成 fMP4 流，
 	// 与 vmp4 并行可切换；原生 <video>.src 直喂。
 	VFFURL string `json:"vff_url,omitempty"`
+	// VffGoURL 是纯 Go 直喂路线（vffgo）无状态主 mux 地址：后端按需回源解密样本，
+	// 原生 <video>.src 直喂；与 vmp4/vff 同级并行可切换。
+	VffGoURL string `json:"vffgo_url,omitempty"`
 	// VffMseURL 是 vffmse 路线基础地址：后端 libavformat demux，按需 seek 读出
 	// fMP4 分片，前端 MSE appendBuffer；与 vmp4/vff 同级并行可切换。两入口挂在此
 	// token 下：<VffMseURL>/init、<VffMseURL>/play（seek_tick 刻度锚点 / seek_pts 秒）。
@@ -146,8 +149,8 @@ type Service struct {
 	// 内部状态全部收敛到 vmp4 子包，Service 仅作为其 Backend 适配层。
 	vmp4 *vmp4.Manager
 
-	// vffgo 纯 Go 直喂通路：内核虚拟会话 + 独立随机端口会话外壳都收敛到 vffgo 子包，
-	// Service 仅作为其 Backend 适配层与门面转发。
+	// vffgo 纯 Go 直喂通路：无状态主 mux 入口，不建会话 listener；内核计划与缓存收敛到
+	// vffgo 子包，Service 仅作为其 Backend 适配层与门面转发。
 	vffgoCore *vffgo.Manager
 
 	// vff ffmpeg 库路线管理器：复用 Demuxer 长连接 + 库内 remux 成 fMP4 流，
@@ -458,21 +461,33 @@ func (s *Service) ResetRoute(family string) {
 // Resolve resolves playback info for an episode and registers short-lived stream tokens.
 // seriesID 为前端路由携带的剧集 id（用于方案 B 磁盘缓存归拢目录）；为空时回退 video_id。
 func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID, seriesID string, forceRefresh bool) (*PlaybackInfo, error) {
+	tAll := time.Now()
 	now := time.Now()
 	if !forceRefresh {
 		s.mu.RLock()
 		if cached, ok := s.playbackCache[episodeID]; ok && now.Before(cached.expiresAt) {
 			info := cached.info
 			s.mu.RUnlock()
+			if s.logger != nil {
+				s.logger.Printf("resolve ep=%s cache hit took %dms", episodeID, time.Since(tAll).Milliseconds())
+			}
 			return info, nil
 		}
 		s.mu.RUnlock()
 	}
 
+	tUp := time.Now()
 	pb, err := client.ResolvePlayback(ctx, episodeID, sdk.PlaybackOptions{})
+	if s.logger != nil {
+		s.logger.Printf("resolve ep=%s upstream ResolvePlayback took %dms err=%v", episodeID, time.Since(tUp).Milliseconds(), err)
+	}
 	var keyHex string
 	if errors.Is(err, sdk.ErrDRMProtected) && pb != nil {
+		tKey := time.Now()
 		key, kerr := sdk.ContentKey(pb)
+		if s.logger != nil {
+			s.logger.Printf("resolve ep=%s ContentKey took %dms err=%v", episodeID, time.Since(tKey).Milliseconds(), kerr)
+		}
 		if kerr != nil {
 			return nil, fmt.Errorf("derive content key: %w", kerr)
 		}
@@ -486,7 +501,13 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID, se
 	// 主路径只下发不可解的 bytevc2（VVC）时，应用层走内嵌 fplay fallback_api
 	// 换 HEVC（codec_type=3）重试；兜底逻辑在本项目业务层完成，不改 SDK。
 	if !hasDecodableStream(pb) {
-		if fb := s.resolveFallback(ctx, episodeID); fb != nil && hasDecodableStream(fb) {
+		tFb := time.Now()
+		fb := s.resolveFallback(ctx, episodeID)
+		usedFb := fb != nil && hasDecodableStream(fb)
+		if s.logger != nil {
+			s.logger.Printf("resolve ep=%s fallback_api took %dms used=%v", episodeID, time.Since(tFb).Milliseconds(), usedFb)
+		}
+		if usedFb {
 			pb = fb
 			keyHex = "" // 主路径遗留密钥不带入兜底流；按兜底模型重新解
 			if pb.Protected {
@@ -576,8 +597,10 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID, se
 		vmp4URL := ""
 		vffURL := ""
 		vffMseURL := ""
+		vffgoURL := ""
 		if pb.AudioURL == "" {
 			vmp4URL = "/api/vmp4/play/" + tok
+			vffgoURL = "/api/vffgo/play/" + tok
 			if vffOk {
 				vffURL = "/api/vff/play/" + tok
 			}
@@ -605,6 +628,7 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID, se
 			DownloadURL:    "/api/stream/" + tok + "?download=1",
 			VMP4URL:        vmp4URL,
 			VFFURL:         vffURL,
+			VffGoURL:       vffgoURL,
 			VffMseURL:      vffMseURL,
 		})
 	}
@@ -639,6 +663,9 @@ func (s *Service) Resolve(ctx context.Context, client *sdk.Client, episodeID, se
 	}
 	s.mu.Unlock()
 
+	if s.logger != nil {
+		s.logger.Printf("resolve ep=%s done streams=%d total=%dms", episodeID, len(options), time.Since(tAll).Milliseconds())
+	}
 	return info, nil
 }
 
@@ -1109,34 +1136,55 @@ func (s *Service) streamDecryptedLive(w http.ResponseWriter, r *http.Request, en
 }
 
 func (s *Service) proxyClearStream(w http.ResponseWriter, r *http.Request, entry *streamEntry, download bool, filename string) {
-	urls := []string{entry.url}
-	if entry.backupURL != "" && entry.backupURL != entry.url {
-		urls = append(urls, entry.backupURL)
-	}
-
 	var resp *http.Response
 	var lastErr error
-	for _, target := range urls {
-		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, target, nil)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if rng := r.Header.Get("Range"); rng != "" {
-			req.Header.Set("Range", rng)
-		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
-		res, err := s.httpClient.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if res.StatusCode >= 200 && res.StatusCode < 300 {
-			resp = res
+	ctx := r.Context()
+	rangeHeader := r.Header.Get("Range")
+	for _, target := range candidateSourceURLs(entry) {
+		var terminal bool
+		for attempt := 0; attempt <= sourceRetryMax; attempt++ {
+			if ctx.Err() != nil {
+				terminal = true
+				lastErr = ctx.Err()
+				break
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+			if err != nil {
+				terminal = true
+				lastErr = err
+				break
+			}
+			if rangeHeader != "" {
+				req.Header.Set("Range", rangeHeader)
+			}
+			req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
+			res, doErr := s.httpClient.Do(req)
+			if doErr != nil {
+				lastErr = doErr
+				if attempt < sourceRetryMax && sleepRetry(ctx) {
+					continue
+				}
+				break
+			}
+			if res.StatusCode >= 200 && res.StatusCode < 300 {
+				resp = res
+				break
+			}
+			_ = res.Body.Close()
+			lastErr = fmt.Errorf("upstream status %d", res.StatusCode)
+			terminal = !isRetryablePreflightStatus(res.StatusCode)
+			// 502/503/504 属瞬时抖动，同候选退避再试；其余可换源状态交由外层换下一个候选。
+			if isRetryableUpstreamStatus(res.StatusCode) && attempt < sourceRetryMax && sleepRetry(ctx) {
+				continue
+			}
 			break
 		}
-		_ = res.Body.Close()
-		lastErr = fmt.Errorf("upstream status %d", res.StatusCode)
+		if resp != nil {
+			break
+		}
+		if terminal {
+			break
+		}
 	}
 	if resp == nil {
 		http.Error(w, fmt.Sprintf("upstream media unavailable: %v", lastErr), http.StatusBadGateway)
@@ -1269,6 +1317,7 @@ func (s *Service) runFFmpegDecrypt(ctx context.Context, entry *streamEntry, fina
 }
 
 func (s *Service) cleanupLoop() {
+	// 回收巡检间隔：淘汰过期主表 entry / 播放缓存，以及各族空闲计划表与磁盘缓存。
 	ticker := time.NewTicker(10 * time.Minute)
 	defer ticker.Stop()
 	for range ticker.C {
@@ -1293,7 +1342,6 @@ func (s *Service) cleanupLoop() {
 		if s.vffgoCore != nil {
 			s.vffgoCore.EvictDisk()
 			s.vffgoCore.PruneSessions()
-			s.vffgoCore.PruneIdle()
 		}
 		if s.vff != nil {
 			s.vff.PruneIdle()

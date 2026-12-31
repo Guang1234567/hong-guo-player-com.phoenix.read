@@ -77,6 +77,10 @@ const slotAutoplay: [boolean, boolean] = [false, false]
 const preloadReady = ref(false)
 const preloadRequestedFor = ref('')
 
+// 每个槽位本次进集内是否已用过一次自动重解析。对齐 MyDouyin：可重试故障只自愈一次，
+// 重解析出来的新会话再失败落手动遮罩；切集 / 切路线时重置。
+const slotAutoRetried: [boolean, boolean] = [false, false]
+
 // Playback UI state
 const isPlaying = ref(false)
 const isBuffering = ref(false)
@@ -221,6 +225,36 @@ function releaseAllSlots(): void {
   clearSlot(1)
 }
 
+// 浏览器 MediaError code：1=ABORTED(主动中止) 2=NETWORK(网络/HTTP 错误，可重试)
+// 3=DECODE 4=SRC_NOT_SUPPORTED(编码/格式，不可重试)。编码不支持在 resolve 阶段已被
+// streamPlayable 拦下，装到 <video> 的流通常不会走到 3/4。
+function isRetryableMediaError(code?: number): boolean {
+  return code === 2
+}
+
+// 统一媒体错误入口：区分可重试的网络/上游过期故障与不可重试的解码/格式故障。
+// 可重试且本次进集尚未自愈过时，交回上层重走解析（保留位置与暂停快照），不落地手动遮罩；
+// 否则显示错误遮罩，等用户手动重新解析。
+function handleStreamError(slot: 0 | 1, code: number | undefined, message?: string) {
+  if (slotLoadGen[slot] === 0) return
+  if (slot !== activeSlot.value) {
+    // 待机槽失败：清预载就绪，不打断当前播放。
+    preloadReady.value = false
+    return
+  }
+  if (!slotSrc.value[slot]) return
+  const retryable = isRetryableMediaError(code)
+  if (retryable && !slotAutoRetried[slot]) {
+    slotAutoRetried[slot] = true
+    emit('retry')
+    return
+  }
+  isBuffering.value = false
+  if (!props.playError) {
+    streamError.value = message || '视频流加载失败，请点击重新解析'
+  }
+}
+
 /** 把播放器实例的状态事件接到 UI 响应式状态；组件不直接感知具体引擎类型。 */
 function wirePlayerEvents(slot: 0 | 1, player: BasePlayerSession, gen: number) {
   player.on('status', (status, err) => {
@@ -254,12 +288,11 @@ function wirePlayerEvents(slot: 0 | 1, player: BasePlayerSession, gen: number) {
           showHud(false)
         }
         break
-      case 'error':
-        isBuffering.value = false
-        if (!props.playError && slotSrc.value[slot]) {
-          streamError.value = err?.message || '视频流加载失败，请点击重新解析'
-        }
+      case 'error': {
+        const code = (err as Error & { code?: number } | undefined)?.code
+        handleStreamError(slot, code, err?.message)
         break
+      }
     }
   })
 
@@ -290,12 +323,10 @@ function wirePlayerEvents(slot: 0 | 1, player: BasePlayerSession, gen: number) {
     if (d > 0) duration.value = Math.max(duration.value, d)
   })
 
-  player.on('fatal', () => {
+  player.on('fatal', (err) => {
     if (slotLoadGen[slot] !== gen) return
-    isBuffering.value = false
-    if (!props.playError && slotSrc.value[slot]) {
-      streamError.value = '视频流加载失败，请点击重新解析'
-    }
+    const code = (err as Error & { code?: number } | undefined)?.code
+    handleStreamError(slot, code, err?.message)
   })
 }
 
@@ -371,6 +402,15 @@ async function loadIntoSlot(
 }
 
 // React to active stream changes (instant handover if preloaded in standby slot)
+// 切集才重置自动重试资格；同集 refresh 重解析 / 切路线 / 换清晰度不重置，保证重试出来的新会话再失败落手动（不连锁）。
+watch(
+  () => props.currentEpisode?.id,
+  () => {
+    slotAutoRetried[0] = false
+    slotAutoRetried[1] = false
+  },
+)
+
 watch(
   () => props.activeStream,
   (stream) => {
@@ -538,7 +578,13 @@ function onCanPlay(slot: 0 | 1) {
 
 function onWaiting(slot: 0 | 1) {
   if (slot !== activeSlot.value || slotPlayer[slot]) return
+  console.debug('[diag-player] waiting', { slot, active: activeSlot.value, t: Math.round(currentTime.value), dur: duration.value, token: slotToken.value[slot] })
   isBuffering.value = true
+}
+
+function onStalled(slot: 0 | 1) {
+  if (slot !== activeSlot.value) return
+  console.debug('[diag-player] stalled', { slot, active: activeSlot.value, t: Math.round(currentTime.value), dur: duration.value, token: slotToken.value[slot] })
 }
 
 function onPlaying(slot: 0 | 1) {
@@ -584,6 +630,7 @@ function onTimeUpdate(slot: 0 | 1) {
 }
 
 function onEnded(slot: 0 | 1) {
+  console.debug('[diag-player] ended', { slot, active: activeSlot.value, t: Math.round(currentTime.value), dur: duration.value, autoNext: props.autoNext, hasNext: hasNext.value, token: slotToken.value[slot] })
   if (slot !== activeSlot.value || slotPlayer[slot]) return
   isPlaying.value = false
   if (props.autoNext && hasNext.value) {
@@ -594,14 +641,9 @@ function onEnded(slot: 0 | 1) {
 }
 
 function onError(slot: 0 | 1) {
-  if (slot !== activeSlot.value) {
-    preloadReady.value = false
-    return
-  }
-  isBuffering.value = false
-  if (!props.playError && slotSrc.value[slot]) {
-    streamError.value = '视频流加载失败，请点击重新解析'
-  }
+  const el = videoRefs.value[slot]
+  console.debug('[diag-player] error', { slot, active: activeSlot.value, code: el?.error?.code, t: Math.round(currentTime.value), token: slotToken.value[slot] })
+  handleStreamError(slot, el?.error?.code)
 }
 
 function togglePlay(withFeedback = false) {
@@ -1178,6 +1220,7 @@ onBeforeUnmount(() => {
         @loadeddata="onCanPlay(idx)"
         @canplay="onCanPlay(idx)"
         @waiting="onWaiting(idx)"
+        @stalled="onStalled(idx)"
         @playing="onPlaying(idx)"
         @pause="onPause(idx)"
         @timeupdate="onTimeUpdate(idx)"

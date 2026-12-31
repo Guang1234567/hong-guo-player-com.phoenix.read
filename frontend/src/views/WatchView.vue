@@ -330,7 +330,7 @@ const canSwitchRemux = computed(
 const canVffMse = computed(() => !!activeStream.value?.vffmse_url)
 // 纯 TS 本地组片双 SB 全局轴：资格基于直连上游 URL，不依赖 vffmse_url 后端会话。
 const canVffMseTs = computed(() => canAttemptDualGlobalTs(activeStream.value as StreamOption | null))
-// vffgo 独立端口直喂：HTTP vffgoOpenSession(stream.token) 建会话，资格基于直喂口径 + 流上 token。
+// vffgo 纯 Go 无状态直喂：资格基于直喂口径 + vffgo_url。
 const canVffgo = computed(
   () => !!activeStream.value && canAttemptVffgo(activeStream.value),
 )
@@ -392,7 +392,7 @@ function switchRoute(route: RouteChoice) {
     switchToMse(route as PlaybackMode)
     return
   }
-  // vffgo 独立端口直喂：写入 playbackMode 偏好后重建当前集，保留播放位置。
+  // vffgo 纯 Go 直喂：写入 playbackMode 偏好后重建当前集，保留播放位置。
   if (route === 'vffgo') {
     if (prefsStore.playbackMode === 'vffgo') return
     prefsStore.playbackMode = 'vffgo'
@@ -413,12 +413,12 @@ function switchRoute(route: RouteChoice) {
 
 // 切换 remux 路线（vff ffmpeg 库 / vmp4 纯 Go）：写入偏好后重建当前集，保留播放位置。
 function switchRemuxRoute(route: RemuxRoute) {
-  // 当前实际会话：vffmse 系为 MSE 引擎、vffgo 为独立端口直喂会话，普通 remux 直喂下 currentMode 为 null。
+  // 当前实际会话：vffmse 系为 MSE 引擎、vffgo 为纯 Go 直喂会话，普通 remux 直喂下 currentMode 为 null。
   const curMode = playerRef.value?.currentMode() ?? null
   const onMse = curMode !== null && isVffMseMode(curMode)
   const onVffgo = curMode === 'vffgo'
   // 仅当「当前已是同一直喂路线」才跳过；从 MSE / vffgo 切来即便 remuxRoute 偏好值
-  // 相同（默认 vmp4）也要强制重建直喂，否则旧 MSE blob / vffgo listener 会话不会被拆除。
+  // 相同（默认 vmp4）也要强制重建直喂，否则旧 MSE blob / vffgo 媒体源不会被拆除。
   const alreadyOnRoute = !onMse && !onVffgo && prefsStore.remuxRoute === route
   if (alreadyOnRoute) return
   prefsStore.remuxRoute = route
@@ -429,6 +429,15 @@ function switchRemuxRoute(route: RemuxRoute) {
     selectEpisode(currentEpisode.value, true)
   }
 }
+// 播放失败重解析（自动重试 / 手动按钮共用）：先记位置与暂停快照，再强制回上游拿新地址。
+// 暂停中出错则重试完仍暂停，播放中出错则续播；对齐 MyDouyin 保留位置重走 play。
+function onPlayerRetry() {
+  if (!currentEpisode.value) return
+  resumeSeconds.value = playerRef.value?.getCurrentTime() || 0
+  resumePaused.value = playerRef.value?.isPaused() ?? false
+  selectEpisode(currentEpisode.value, true)
+}
+
 // 下载按钮禁用：vmp4 流不看 ffmpeg；旧链路流在 ffmpeg 不可用且需要时禁用
 const downloadDisabled = computed(() => !canDownloadVMP4.value && !ffmpegOk.value && currentNeedsFFmpeg.value)
 
@@ -921,7 +930,7 @@ onBeforeUnmount(() => {
             @update:danmaku-enabled="(v) => (danmakuEnabled = v)"
             @update:auto-next="(v) => (autoNext = v)"
             @update:playback-rate="(v) => (playbackRate = v)"
-            @retry="currentEpisode && selectEpisode(currentEpisode, true)"
+            @retry="onPlayerRetry"
             @time-update="onPlayerTimeUpdate"
             @request-preload-next="handlePreloadNext"
           />
@@ -1014,7 +1023,7 @@ onBeforeUnmount(() => {
                 class="btn btn-sm ctrl-btn ctrl-icon-btn"
                 title="重新解析播放地址"
                 aria-label="重新解析播放地址"
-                @click="selectEpisode(currentEpisode, true)"
+                @click="onPlayerRetry"
               >
                 <RefreshCw :size="14" />
               </button>
@@ -1030,7 +1039,7 @@ onBeforeUnmount(() => {
                 @change="switchRoute(($event.target as HTMLSelectElement).value as RouteChoice)"
               >
                 <option v-if="activeStream?.vmp4_url" value="vmp4">后端・流式解密・pure-golang</option>
-                <option v-if="canVffgo" value="vffgo">后端・独立端口直喂・pure-golang (vffgo)</option>
+                <option v-if="canVffgo" value="vffgo">后端・流式解密・pure-golang (vffgo)</option>
                 <option v-if="activeStream?.vff_url" value="vff">后端・流式解密・ffmpeg</option>
                 <option v-if="canVffMseTs" value="vffmse-dual-global-ts">前端・MSE・双 SB・全局轴 + 前端・本地解密・pure-TS</option>
                 <option v-if="activeStream?.vffmse_url" value="vffmse-dual-global-go">前端・MSE・双 SB・全局轴 + 后端・流式解密・pure-golang</option>

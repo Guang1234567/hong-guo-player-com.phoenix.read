@@ -14,18 +14,14 @@ import (
 // 超时由上层 cleanupLoop 经 PruneSessions 淘汰，避免长时间浏览多集后计划无限累积。
 const vffgoSessionTTL = 30 * time.Minute
 
-// Manager 聚合一条 vffgo 直喂链路所需的全部内部状态：密文 chunk 二级缓存、原样代理计划表、
-// 独立随机端口会话外壳（route 表 + listener）。它由 media 父包适配层持有并注入 Backend
-// 适配；api 控制面只经 media 门面转发，不直接接触本子包。
+// Manager 聚合一条 vffgo 直喂链路所需的全部内部状态：密文 chunk 二级缓存、原样代理计划表。
+// 无状态主 mux 入口：后端不持有每会话 listener 句柄，请求即来即处理；计划与缓存跨请求复用。
+// 它由 media 父包适配层持有并注入 Backend 适配；api 控制面只经 media 门面转发，不直接接触本子包。
 type Manager struct {
 	backend Backend
 
 	cache    *vffgoCache
 	sessions sync.Map
-
-	// 外壳 route 表：每会话一个 127.0.0.1 随机端口子 mux 的句柄生命周期。
-	mu     sync.Mutex
-	routes map[string]*vffgoRoute
 }
 
 // NewManager 构造 vffgo 内核管理器。cacheRoot 为密文 chunk 磁盘缓存根目录，diskMaxBytes
@@ -34,7 +30,6 @@ func NewManager(b Backend, cacheRoot string, diskMaxBytes int64) *Manager {
 	return &Manager{
 		backend: b,
 		cache:   newVffgoCache(cacheRoot, diskMaxBytes),
-		routes:  make(map[string]*vffgoRoute),
 	}
 }
 
@@ -102,10 +97,9 @@ func (m *Manager) PruneSessions() {
 // ClearCache 清空双层段包内存缓存。
 func (m *Manager) ClearCache() { m.cache.Clear() }
 
-// Reset 按模式生命周期回收本族全部易变状态：关闭全部外壳会话、清空计划表与密文缓存。
+// Reset 按模式生命周期回收本族全部易变状态：清空计划表与密文缓存。
 // 顶层共享的解密器/样本表/清单缓存不在本方法回收范围。
 func (m *Manager) Reset() {
-	m.CloseAllRoutes()
 	m.sessions.Range(func(k, _ any) bool {
 		m.sessions.Delete(k)
 		return true

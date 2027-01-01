@@ -1,7 +1,9 @@
 package vffgo
 
 import (
+	"bytes"
 	"context"
+	"io"
 
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/mp4box"
 )
@@ -19,6 +21,14 @@ func (f *fakeBackend) FetchSource(ctx context.Context, src Source, start, end in
 		return f.fetch(ctx, src, start, end)
 	}
 	return nil, 0, 0, nil
+}
+
+func (f *fakeBackend) FetchStream(ctx context.Context, src Source, start, end int64) (io.ReadCloser, int64, error) {
+	raw, base, _, err := f.FetchSource(ctx, src, start, end)
+	if err != nil {
+		return nil, 0, err
+	}
+	return io.NopCloser(bytes.NewReader(raw)), base, nil
 }
 
 func (f *fakeBackend) Decryptor(keyHex string) (Decryptor, error) { return f.dec, nil }

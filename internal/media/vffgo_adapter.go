@@ -48,7 +48,23 @@ type vffgoBackend struct{ svc *Service }
 
 // FetchSource 回源上游取字节区间，委托现有 fetchSourceRangeMeta 原语，一并返回上游总大小。
 func (b vffgoBackend) FetchSource(ctx context.Context, src vffgo.Source, start, end int64) ([]byte, int64, int64, error) {
-	return b.svc.fetchSourceRangeMeta(ctx, entryFromVffGoSource(src), start, end)
+	t0 := time.Now()
+	raw, base, total, err := b.svc.fetchSourceRangeMeta(ctx, entryFromVffGoSource(src), start, end)
+	b.svc.logger.Printf("vffgo fetch episode=%s range=%d-%d bytes=%d took=%dms err=%v", src.EpisodeID, start, end, len(raw), time.Since(t0).Milliseconds(), err)
+	return raw, base, total, err
+}
+
+// FetchStream 流式回源，委托现有 fetchSourceStream 原语；打点只反映建连到响应头耗时，
+// 主体读流耗时由 serveRange 按块统计。
+func (b vffgoBackend) FetchStream(ctx context.Context, src vffgo.Source, start, end int64) (io.ReadCloser, int64, error) {
+	t0 := time.Now()
+	rc, base, err := b.svc.fetchSourceStream(ctx, entryFromVffGoSource(src), start, end)
+	if err != nil {
+		b.svc.logger.Printf("vffgo fetch(stream) episode=%s range=%d-%d took=%dms err=%v", src.EpisodeID, start, end, time.Since(t0).Milliseconds(), err)
+		return nil, 0, err
+	}
+	b.svc.logger.Printf("vffgo fetch(stream) episode=%s range=%d-%d stream-open took=%dms", src.EpisodeID, start, end, time.Since(t0).Milliseconds())
+	return rc, base, nil
 }
 
 // Decryptor 按 keyHex 取复用解密器，适配为 vffgo.Decryptor 接口。

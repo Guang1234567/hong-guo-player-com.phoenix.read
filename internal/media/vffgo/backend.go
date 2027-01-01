@@ -10,6 +10,7 @@ package vffgo
 import (
 	"context"
 	"crypto/cipher"
+	"io"
 	"time"
 
 	"github.com/Guang1234567/hong-guo-player-com.phoenix.read/internal/media/mp4box"
@@ -43,6 +44,9 @@ type Backend interface {
 	// FetchSource 回源上游取 [start,end] 字节（密文或明文），backupURL 依次重试；
 	// 返回数据、Content-Range 对齐后的实际起始偏移，以及上游总字节数 total（不可解析为 0）。
 	FetchSource(ctx context.Context, src Source, start, end int64) (raw []byte, base int64, total int64, err error)
+	// FetchStream 流式回源上游 [start,end]，返回顺序读取的响应体与 Content-Range 对齐起始偏移；
+	// 调用方负责关闭 body。在线开放区间按固定块边读边解边吐，不在内存囤整集。
+	FetchStream(ctx context.Context, src Source, start, end int64) (rc io.ReadCloser, base int64, err error)
 	// Decryptor 按 keyHex 取复用解密器；keyHex 为空返回 (nil, nil)（不加密）。
 	Decryptor(keyHex string) (Decryptor, error)
 	// ParsedMoov 按需回源并解析样本表（结果缓存由上层负责），不下载整集、不落盘。

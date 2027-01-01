@@ -17,6 +17,10 @@ import (
 // 一次 RTT 拿到样本表与补丁定位所需的原始头部字节。
 const cencProbeSize = 512 << 10
 
+// vffgoStreamBlock 在线开放区间流式回源的固定块大小：边读边解边吐，首帧只等一块到位，
+// 不在内存囤整集密文。
+const vffgoStreamBlock = 512 << 10
+
 // piffSencUUID PIFF SampleEncryptionBox UUID：a2394f52-5a9b-4f14-a244-6c427c648df4。
 var piffSencUUID = [16]byte{
 	0xa2, 0x39, 0x4f, 0x52, 0x5a, 0x9b, 0x4f, 0x14,
@@ -92,6 +96,15 @@ func (p *cencPlan) serveRange(ctx context.Context, m *Manager, lo, hi uint64, w 
 	pos := lo
 	headLen := uint64(len(p.head))
 
+	// 首段写出打点：整条请求第一次把字节写回播放器的时机（日志时间戳与 header sent 对账）。
+	first := true
+	reportFirst := func(offset uint64, n int) {
+		if first {
+			first = false
+			m.backend.Logf("vffgo first-write episode=%s offset=%d bytes=%d", p.source.EpisodeID, offset, n)
+		}
+	}
+
 	for pos <= hi {
 		select {
 		case <-ctx.Done():
@@ -108,6 +121,7 @@ func (p *cencPlan) serveRange(ctx context.Context, m *Manager, lo, hi uint64, w 
 			if _, err := w.Write(data); err != nil {
 				return err
 			}
+			reportFirst(pos, len(data))
 			if flush != nil {
 				flush.Flush()
 			}
@@ -121,33 +135,42 @@ func (p *cencPlan) serveRange(ctx context.Context, m *Manager, lo, hi uint64, w 
 			if _, err := w.Write(cached); err != nil {
 				return err
 			}
+			reportFirst(pos, len(cached))
 			pos += uint64(len(cached))
 			continue
 		}
 
-		// 3. 空洞：向后定界到下一段已缓存起点之前，一次回源落缓存。
+		// 3. 空洞：向后定界到下一段已缓存起点之前，流式回源，按固定块边解边吐并回填缓存，
+		// 首帧只等一块到位，不在内存囤整集密文。
 		holeEnd := uint64(m.cache.nextHoleEnd(prefix, int64(pos), int64(hi)))
-		raw, base, _, err := m.backend.FetchSource(ctx, p.source, int64(pos), int64(holeEnd))
+		rc, base, err := m.backend.FetchStream(ctx, p.source, int64(pos), int64(holeEnd))
 		if err != nil {
 			return err
 		}
-		m.cache.PutCipher(prefix, base, raw)
-
-		segLo := max(pos, uint64(base))
-		segHi := min(holeEnd, uint64(base)+uint64(len(raw))-1)
-		if segLo > segHi {
-			pos = holeEnd + 1
-			continue
+		streamPos := max(pos, uint64(base))
+		buf := make([]byte, vffgoStreamBlock)
+		for {
+			n, readErr := rc.Read(buf)
+			if n > 0 {
+				chunk := buf[:n]
+				m.cache.PutCipher(prefix, int64(streamPos), chunk)
+				p.transform(chunk, streamPos)
+				if _, err := w.Write(chunk); err != nil {
+					_ = rc.Close()
+					return err
+				}
+				reportFirst(streamPos, n)
+				if flush != nil {
+					flush.Flush()
+				}
+				streamPos += uint64(n)
+			}
+			if readErr != nil {
+				break
+			}
 		}
-		data := raw[segLo-uint64(base) : segHi-uint64(base)+1]
-		p.transform(data, segLo)
-		if _, err := w.Write(data); err != nil {
-			return err
-		}
-		if flush != nil {
-			flush.Flush()
-		}
-		pos = segHi + 1
+		_ = rc.Close()
+		pos = streamPos
 	}
 	return nil
 }

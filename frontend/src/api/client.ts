@@ -109,6 +109,7 @@ export interface Danmaku {
 export interface DanmakuResponse {
   items: Danmaku[]
   total?: number
+  has_more?: boolean
 }
 
 export interface Comment {

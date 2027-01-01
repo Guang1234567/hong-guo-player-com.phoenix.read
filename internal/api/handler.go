@@ -1335,6 +1335,7 @@ func (s *Server) handleDanmaku(w http.ResponseWriter, r *http.Request) {
 		var all []model.Danmaku
 		seen := make(map[string]struct{})
 		var total int64
+		var lastHasMore bool
 		cursor := ""
 		for i := 0; i < 12; i++ {
 			page, err := client.ListDanmaku(ctx, seriesID, episodeID, sdk.DanmakuOptions{
@@ -1348,6 +1349,7 @@ func (s *Server) handleDanmaku(w http.ResponseWriter, r *http.Request) {
 				writeSDKError(w, err)
 				return
 			}
+			lastHasMore = page.HasMore
 			if page.Total > total {
 				total = page.Total
 			}
@@ -1369,8 +1371,9 @@ func (s *Server) handleDanmaku(w http.ResponseWriter, r *http.Request) {
 			all = []model.Danmaku{}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"items": all,
-			"total": total,
+			"items":     all,
+			"total":     total,
+			"has_more":  lastHasMore,
 		})
 		return
 	}

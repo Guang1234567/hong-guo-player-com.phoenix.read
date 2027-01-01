@@ -178,6 +178,8 @@ const danmakuList = ref<Danmaku[]>([])
 const danmakuTotal = ref(0)
 const danmakuLoading = ref(false)
 const danmakuLoaded = ref(false)
+const danmakuError = ref('')
+const danmakuHasMore = ref(false)
 const currentSec = ref(0)
 const activePanel = ref<'episodes' | 'danmaku' | 'comments'>('episodes')
 
@@ -493,6 +495,8 @@ async function loadSeries(id: string) {
   danmakuTotal.value = 0
   danmakuLoaded.value = false
   danmakuLoading.value = false
+  danmakuError.value = ''
+  danmakuHasMore.value = false
   resetComments()
   episodeTotal.value = 0
   seriesTotal.value = 0
@@ -580,6 +584,8 @@ async function selectEpisode(ep: Episode, refresh = false) {
   danmakuTotal.value = 0
   danmakuLoaded.value = false
   danmakuLoading.value = false
+  danmakuError.value = ''
+  danmakuHasMore.value = false
   resetComments()
   episodeTotal.value = 0
   nextPlayback.value = null
@@ -784,19 +790,24 @@ async function loadComments(reset = false) {
   }
 }
 
-function loadDanmaku(ep: Episode) {
+function loadDanmaku(ep: Episode | null, force = false) {
   const sid = seriesId.value
-  if (!sid || !ep.id || danmakuLoading.value || danmakuLoaded.value) return
+  if (!sid || !ep || !ep.id || danmakuLoading.value || (danmakuLoaded.value && !force)) return
   danmakuLoading.value = true
+  danmakuError.value = ''
   api
     .danmaku(sid, ep.id)
     .then((res) => {
       if (currentEpisode.value?.id !== ep.id) return
       danmakuList.value = (res.items || []).sort((a, b) => a.offset_ms - b.offset_ms)
       danmakuTotal.value = res.total || 0
+      danmakuHasMore.value = !!res.has_more
       danmakuLoaded.value = true
     })
-    .catch(() => {})
+    .catch((e) => {
+      if (currentEpisode.value?.id !== ep.id) return
+      danmakuError.value = e?.message || '弹幕加载失败，请重试'
+    })
     .finally(() => {
       if (currentEpisode.value?.id === ep.id) danmakuLoading.value = false
     })
@@ -1330,7 +1341,19 @@ onBeforeUnmount(() => {
                 <span v-if="d.likes && d.likes > 0" class="dm-likes">♡ {{ d.likes }}</span>
               </button>
             </div>
-            <div v-else class="dm-empty">本集暂无弹幕</div>
+            <div v-else class="dm-empty">
+              <template v-if="danmakuLoading">正在加载弹幕…</template>
+              <template v-else-if="danmakuError">
+                <span>{{ danmakuError }}</span>
+                <button class="dm-retry" @click="loadDanmaku(currentEpisode, true)">重试</button>
+              </template>
+              <template v-else-if="danmakuHasMore || danmakuTotal > 0">
+                <span>暂未获取到可显示的弹幕</span>
+                <span v-if="!danmakuHasMore && danmakuTotal > 0" class="dm-empty-sub">红果只向每台设备下发部分精选弹幕，本集没有下发到这台设备的弹幕</span>
+                <button class="dm-retry" @click="loadDanmaku(currentEpisode, true)">{{ danmakuHasMore ? '加载更多弹幕' : '重新加载' }}</button>
+              </template>
+              <template v-else>本集暂无弹幕</template>
+            </div>
           </div>
 
           <div v-if="activePanel === 'comments'" class="cm-panel">
@@ -2105,6 +2128,26 @@ onBeforeUnmount(() => {
   text-align: center;
   font-size: 13px;
   color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.dm-empty-sub {
+  max-width: 240px;
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.dm-retry {
+  padding: 5px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--accent);
+  background: transparent;
+  color: var(--accent);
+  font-size: 12px;
+  cursor: pointer;
 }
 
 .cm-panel {
